@@ -1,9 +1,5 @@
 use std::{
-    collections::HashMap,
-    future::Future,
-    path::PathBuf,
-    pin::{pin, Pin},
-    sync::RwLock,
+    collections::HashMap, future::Future, path::PathBuf, pin::{pin, Pin}, sync::{Arc, Mutex, RwLock}
 };
 
 use clap::Parser;
@@ -16,11 +12,15 @@ use statime::{
         InBmca, Measurement, Port, PortAction, PortActionIterator,
         TimestampContext, MAX_DATA_LEN,
     },
-    time::Time,
+    time::{Duration, Time},
     Clock, PtpInstance, PtpInstanceState, SharedClock,
 };
 use statime_linux::{
-    clock::{LinuxClock, PortTimestampToTime}, config::ProtocolVersion, initialize_logging_parse_config, observer::ObservableInstanceState, socket::{
+    clock::{LinuxClock, PortTimestampToTime},
+    config::{HardwareClock, PortConfig, ProtocolVersion, SystemClockType},
+    initialize_logging_parse_config,
+    observer::ObservableInstanceState,
+    socket::{
         open_ethernet_socket, open_ipv4_event_socket, open_ipv4_general_socket,
         open_ipv6_event_socket, open_ipv6_general_socket, PtpTargetAddress,
     }, tlvforwarder::TlvForwarder
@@ -40,18 +40,28 @@ trait PortClock:
 {
     fn clone_box(&self) -> Box<dyn PortClock>;
 }
+type BoxedClock = Box<dyn PortClock>;
+
 impl PortClock for LinuxClock {
     fn clone_box(&self) -> Box<dyn PortClock> {
         Box::new(self.clone())
     }
 }
-impl PortClock for SharedClock<OverlayClock<LinuxClock, CallbackExporter>> {
+
+type SharedOverlayClock = SharedClock<OverlayClock<LinuxClock, CallbackExporter>>;
+impl PortClock for SharedOverlayClock {
     fn clone_box(&self) -> Box<dyn PortClock> {
         Box::new(self.clone())
     }
 }
-type BoxedClock = Box<dyn PortClock>;
-type SharedOverlayClock = SharedClock<OverlayClock<LinuxClock, CallbackExporter>>;
+
+type DualLayerOverlayClock = SharedClock<OverlayClock<SharedClock<OverlayClock<LinuxClock, CallbackExporter>>, CallbackExporter>>;
+impl PortClock for DualLayerOverlayClock {
+    fn clone_box(&self) -> Box<dyn PortClock> {
+        Box::new(self.clone())
+    }
+}
+
 
 #[derive(Parser, Debug)]
 #[clap(author, version, about, long_about = None)]
@@ -112,12 +122,14 @@ impl Future for Timer {
 enum SystemClock {
     Linux(LinuxClock),
     Overlay(SharedOverlayClock),
+    DualLayer(DualLayerOverlayClock),
 }
 impl SystemClock {
     fn clone_boxed(&self) -> BoxedClock {
         match self {
             Self::Linux(clock) => Box::new(clock.clone()),
             Self::Overlay(clock) => Box::new(clock.clone()),
+            Self::DualLayer(clock) => Box::new(clock.clone()),
         }
     }
 }
@@ -137,13 +149,29 @@ fn start_clock_task(
 
     match system_clock {
         SystemClock::Linux(system_clock) => {
-            tokio::spawn(clock_task(clock, system_clock, None, mode_receiver));
+            tokio::spawn(clock_task(clock, system_clock, |t1, t3| (t1, t3), mode_receiver));
         }
         SystemClock::Overlay(overlay_clock) => {
             tokio::spawn(clock_task(
                 clock,
                 overlay_clock.clone(),
-                Some(overlay_clock),
+                move |raw_t1, raw_t3| -> (Time, Time) {
+                    let overlay = overlay_clock.0.lock().expect("shared clock lock is tainted");
+                    (overlay.time_from_underlying(raw_t1), overlay.time_from_underlying(raw_t3))
+                },
+                mode_receiver,
+            ));
+        }
+        SystemClock::DualLayer(overlay_clock) => {
+            tokio::spawn(clock_task(
+                clock,
+                overlay_clock.clone(),
+                move |raw_t1, raw_t3| -> (Time, Time) {
+                    let outer_overlay = overlay_clock.0.lock().expect("outer shared clock lock is tainted");
+                    let inner_overlay = outer_overlay.underlying().0.lock().expect("inner shared clock lock is tainted");
+                    let (imed_t1, imed_t3) = (inner_overlay.time_from_underlying(raw_t1), inner_overlay.time_from_underlying(raw_t3));
+                    (outer_overlay.time_from_underlying(imed_t1), outer_overlay.time_from_underlying(imed_t3))
+                },
                 mode_receiver,
             ));
         }
@@ -155,7 +183,7 @@ fn start_clock_task(
 async fn clock_task<C: Clock<Error = impl core::fmt::Debug>>(
     mut clock: LinuxClock,
     mut system_clock: C,
-    system_clock_overlay: Option<SharedOverlayClock>,
+    convert_system_timestamps: impl Fn(Time, Time) -> (Time, Time),
     mut mode_receiver: tokio::sync::watch::Receiver<ClockSyncMode>,
 ) {
     let mut measurement_timer = pin!(Timer::new());
@@ -170,19 +198,15 @@ async fn clock_task<C: Clock<Error = impl core::fmt::Debug>>(
         tokio::select! {
             () = &mut measurement_timer => {
                 let (raw_t1, t2, raw_t3) = clock.system_offset().expect("Unable to determine offset from system clock");
-                let (t1, t3) = match &system_clock_overlay {
-                    Some(shared) => {
-                        let overlay = shared.0.lock().expect("shared clock lock is tainted");
-                        (overlay.time_from_underlying(raw_t1), overlay.time_from_underlying(raw_t3))
-                    },
-                    None => (raw_t1, raw_t3)
-                };
+                let (t1, t3) = convert_system_timestamps(raw_t1, raw_t3);
 
-                log::debug!("Interclock measurement: {} {} {}", t1, t2, t3);
+                //log::debug!("Interclock measurement: {} {} {}", t1, t2, t3);
 
                 let delay = (t3-t1)/2;
                 let offset_a = t2 - t1;
                 let offset_b = t3 - t2;
+
+                log::debug!("Interclock measurement: diff {} delay {delay}", t1+delay-t2);
 
                 let update = match current_mode {
                     ClockSyncMode::FromSystem => {
@@ -240,6 +264,75 @@ async fn clock_task<C: Clock<Error = impl core::fmt::Debug>>(
     }
 }
 
+async fn intermediate_clock_task(
+    source: LinuxClock,
+    mut destination: SharedOverlayClock,
+) {
+    let mut measurement_timer = pin!(Timer::new());
+    let mut update_timer = pin!(Timer::new());
+
+    measurement_timer.as_mut().reset(std::time::Duration::ZERO);
+
+    let mut filter = KalmanFilter::new(KalmanConfiguration::default());
+    let mut allow_jump_after = source.now();
+
+    loop {
+        tokio::select! {
+            () = &mut measurement_timer => {
+                let (t1, t2, t3) = {
+                    let dst_locked = destination.0.lock().expect("destination clock lock tainted");
+                    let t1 = dst_locked.now();
+                    let t2 = source.now();
+                    let t3 = dst_locked.now();
+                    (t1, t2, t3)
+                };
+
+                //log::debug!("Intermediate interclock measurement: {} {} {}", t1, t2, t3);
+
+                let delay = (t3-t1)/2;
+                let offset_a = t2 - t1;
+                let offset_b = t3 - t2;
+                let event_time = t1+delay;
+                //let diff_abs = (t2 - event_time).nanos().saturating_abs();
+
+                log::debug!("Intermediate interclock measurement: diff {} delay {delay}", t1+delay-t2);
+
+                if delay.nanos() < 0 || delay.nanos() > 1_000_000 {
+                    log::warn!("Intermediate interclock measurement: rejecting delay {delay}");
+                    measurement_timer.as_mut().reset(std::time::Duration::from_millis(100));
+                } else {
+                    let m = Measurement {
+                        event_time,
+                        offset: Some(offset_b - delay),
+                        delay: Some(delay),
+                        peer_delay: None,
+                        raw_sync_offset: Some(offset_b),
+                        raw_delay_offset: Some(-offset_a),
+                    };
+                    let update = filter.measurement(m, &mut destination);
+
+                    if let Some(timeout) = update.next_update {
+                        update_timer.as_mut().reset(timeout);
+                    }
+                    measurement_timer.as_mut().reset(std::time::Duration::from_millis(250));
+                }
+            }
+            () = &mut update_timer => {
+                let update = filter.update(&mut destination);
+                if let Some(timeout) = update.next_update {
+                    update_timer.as_mut().reset(timeout);
+                }
+            }
+        }
+    }
+}
+
+struct ClockExportGuard {
+    pub curr_overlay: Option<usrvclock::ClockOverlay>,
+    pub monotonic_clock: LinuxClock,
+    pub grace_period_until: Option<Time>,
+}
+
 #[tokio::main]
 async fn main() {
     actual_main().await;
@@ -266,7 +359,7 @@ async fn actual_main() {
         priority_1: config.priority1,
         priority_2: config.priority2,
         domain_number: config.domain,
-        slave_only: false,
+        slave_only: config.slave_only,
         sdo_id: SdoId::try_from(config.sdo_id).expect("sdo-id should be between 0 and 4095"),
         path_trace: config.path_trace,
     };
@@ -275,6 +368,22 @@ async fn actual_main() {
         TimePropertiesDS::new_arbitrary_time(false, false, TimeSource::InternalOscillator);
 
     let system_clock = if config.virtual_system_clock {
+        let base_clockid = match config.virtual_system_clock_base {
+            SystemClockType::TAI => libc::CLOCK_TAI,
+            SystemClockType::Monotonic => libc::CLOCK_MONOTONIC,
+            SystemClockType::MonotonicRaw => libc::CLOCK_MONOTONIC_RAW,
+            SystemClockType::MonotonicCoarse => libc::CLOCK_MONOTONIC_COARSE,
+        };
+        let guard = if config.virtual_system_clock_base == SystemClockType::TAI && config.usrvclock_export {
+            None
+        } else {
+            Some(Arc::new(Mutex::new(ClockExportGuard {
+                curr_overlay: None,
+                monotonic_clock: LinuxClock::from_clockid(libc::CLOCK_MONOTONIC_COARSE),
+                grace_period_until: None,
+            })))
+        };
+        
         let exporter = if config.usrvclock_export {
             let mut server = usrvclock::Server::new(config.usrvclock_path.clone())
                 .expect("failed to create usrvclock server");
@@ -282,19 +391,71 @@ async fn actual_main() {
                 use fixed::traits::LossyInto;
                 let last_sync: i128 = overlay.last_sync.nanos().lossy_into();
                 let shift: i128 = overlay.shift.nanos().lossy_into();
-                let to_share = usrvclock::ClockOverlay {
-                    clock_id: libc::CLOCK_TAI as i64,
+                let new_overlay = usrvclock::ClockOverlay {
+                    clock_id: base_clockid as i64,
                     last_sync: last_sync as i64,
                     shift: shift as i64,
                     freq_scale: overlay.freq_scale,
                 };
-                server.send(to_share)
+                let mut can_send = true;
+                if let Some(guard) = guard.as_ref() {
+                    can_send = false;
+                    let mut guard = guard.lock().unwrap();
+
+                    // First check whether change is too abrupt
+                    if let Some(last_overlay) = guard.curr_overlay.as_ref() {
+                        //let diff = new_overlay.shift.wrapping_sub(last_overlay.shift);
+                        let now = new_overlay.now_underlying_ns();
+                        let diff = new_overlay.underlying_to_overlay_ns(now)
+                            .wrapping_sub(last_overlay.underlying_to_overlay_ns(now));
+                        if diff.saturating_abs() < 1_000_000 {
+                            if guard.grace_period_until.is_some() {
+                                log::info!("GUARD: clock back to normal after abrupt shift change, sending new overlay");
+                            }
+                            can_send = true;
+                        } else {
+                            log::warn!("GUARD: detected abrupt change: {diff} ns, delaying send");
+                        }
+                    }
+
+                    // If change is too abrupt or we didn't yet have confirmed good overlay, wait the grace period
+                    if !can_send {
+                        let now = guard.monotonic_clock.now();
+                        if let Some(wait_until) = guard.grace_period_until {
+                            if now > wait_until {
+                                log::info!("GUARD: grace period ended, sending new overlay");
+                                can_send = true;
+                            } else {
+                                log::debug!("GUARD: waiting");
+                            }
+                        } else {
+                            log::debug!("GUARD: starting grace period");
+                            guard.grace_period_until = Some(now + Duration::from_nanos(5_000_000_000));
+                        }
+                    }
+
+                    if can_send {
+                        guard.grace_period_until = None;
+                        guard.curr_overlay = Some(new_overlay.clone());
+                    }
+                }
+                if can_send {
+                    server.send(new_overlay);
+                }
             })
         } else {
-            CallbackExporter::from(|_: &statime::overlay_clock::ClockOverlay| {})
+            CallbackExporter::no_op()
         };
-        let overlay_clock = OverlayClock::new(LinuxClock::CLOCK_TAI, exporter);
-        SystemClock::Overlay(SharedClock::new(overlay_clock))
+
+        if config.virtual_system_clock_base == SystemClockType::TAI {
+            let overlay_clock = OverlayClock::new(LinuxClock::CLOCK_TAI, exporter);
+            SystemClock::Overlay(SharedClock::new(overlay_clock))
+        } else {
+            let inner_overlay = SharedClock::new(OverlayClock::new(LinuxClock::CLOCK_TAI, CallbackExporter::no_op()));
+            tokio::spawn(intermediate_clock_task(LinuxClock::from_clockid(base_clockid), inner_overlay.clone()));
+            let outer_overlay = OverlayClock::new(inner_overlay, exporter);
+            SystemClock::DualLayer(SharedClock::new(outer_overlay))
+        }
     } else {
         SystemClock::Linux(LinuxClock::CLOCK_TAI)
     };
@@ -310,10 +471,11 @@ async fn actual_main() {
     let (instance_state_sender, instance_state_receiver) =
         tokio::sync::watch::channel(ObservableInstanceState {
             default_ds: instance.default_ds(),
-            current_ds: instance.current_ds(),
+            current_ds: instance.current_ds(None),
             parent_ds: instance.parent_ds(),
             time_properties_ds: instance.time_properties_ds(),
             path_trace_ds: instance.path_trace_ds(),
+            port_ds: vec![],
         });
     statime_linux::observer::spawn(&config, instance_state_receiver).await;
 
@@ -331,41 +493,56 @@ async fn actual_main() {
 
     let tlv_forwarder = TlvForwarder::new();
 
+    let mut add_hw_clock = |idx: u32, clock_port_map: &mut Vec<Option<usize>>, port_config: &PortConfig| {
+        let mut clock = LinuxClock::open_idx(idx).expect("Unable to open clock");
+        if let Some(id) = clock_name_map.get(&idx) {
+            clock_port_map.push(Some(*id));
+        } else {
+            clock.init().expect("Unable to initialize clock");
+            let id = internal_sync_senders.len();
+            clock_port_map.push(Some(id));
+            clock_name_map.insert(idx, id);
+            internal_sync_senders.push(start_clock_task(clock.clone(), system_clock.clone()));
+        }
+        (
+            Some(idx),
+            Box::new(clock) as BoxedClock,
+            match port_config.protocol_version {
+                ProtocolVersion::PTPv2 => InterfaceTimestampMode::HardwarePTPv2All,
+                ProtocolVersion::PTPv1 => InterfaceTimestampMode::HardwarePTPv1All,
+            },
+        )
+    };
+
+    let add_sw_clock = |clock_port_map: &mut Vec<Option<usize>>| {
+        clock_port_map.push(None);
+        (
+            None,
+            system_clock.clone_boxed(),
+            InterfaceTimestampMode::SoftwareAll,
+        )
+    };
+
     for port_config in config.ports {
         let interface = port_config.interface;
         let network_mode = port_config.network_mode;
-        let (port_clock, timestamping) = match port_config.hardware_clock {
-            Some(idx) => {
-                let mut clock = LinuxClock::open_idx(idx).expect("Unable to open clock");
-                if let Some(id) = clock_name_map.get(&idx) {
-                    clock_port_map.push(Some(*id));
-                } else {
-                    clock.init().expect("Unable to initialize clock");
-                    let id = internal_sync_senders.len();
-                    clock_port_map.push(Some(id));
-                    clock_name_map.insert(idx, id);
-                    internal_sync_senders
-                        .push(start_clock_task(clock.clone(), system_clock.clone()));
+        let (bind_phc, port_clock, timestamping) = match port_config.hardware_clock {
+            HardwareClock::Auto => match interface.lookup_phc() {
+                Some(idx) => add_hw_clock(idx, &mut clock_port_map, &port_config),
+                None => {
+                    log::info!("No hardware clock found, falling back to software timestamping");
+                    add_sw_clock(&mut clock_port_map)
                 }
-                (
-                    Box::new(clock) as BoxedClock,
-                    match port_config.protocol_version {
-                        ProtocolVersion::PTPv2 => InterfaceTimestampMode::HardwarePTPv2All,
-                        ProtocolVersion::PTPv1 => InterfaceTimestampMode::HardwarePTPv1All,
-                    }
-                )
+            },
+            HardwareClock::Required => {
+                let idx = interface.lookup_phc().expect("No hardware clock found");
+                add_hw_clock(idx, &mut clock_port_map, &port_config)
             }
-            None => {
-                clock_port_map.push(None);
-                (
-                    system_clock.clone_boxed(),
-                    InterfaceTimestampMode::SoftwareAll,
-                )
-            }
+            HardwareClock::Specific(idx) => add_hw_clock(idx, &mut clock_port_map, &port_config),
+            HardwareClock::None => add_sw_clock(&mut clock_port_map),
         };
 
         let rng = StdRng::from_entropy();
-        let bind_phc = port_config.hardware_clock;
         let port = instance.add_port(
             port_config.into(),
             KalmanConfiguration::default(),
@@ -505,10 +682,16 @@ async fn run(
         // We don't care if isn't anybody on the other side
         let _ = instance_state_sender.send(ObservableInstanceState {
             default_ds: instance.default_ds(),
-            current_ds: instance.current_ds(),
+            current_ds: instance.current_ds(
+                mut_bmca_ports
+                    .iter()
+                    .filter_map(|v| v.port_current_ds_contribution())
+                    .next(),
+            ),
             parent_ds: instance.parent_ds(),
             time_properties_ds: instance.time_properties_ds(),
             path_trace_ds: instance.path_trace_ds(),
+            port_ds: mut_bmca_ports.iter().map(|v| v.port_ds()).collect(),
         });
 
         let mut clock_states = vec![ClockSyncMode::FromSystem; internal_sync_senders.len()];

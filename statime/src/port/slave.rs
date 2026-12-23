@@ -631,7 +631,12 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, Running,
         let pdelay_id = self.pdelay_seq_ids.generate();
 
         let pdelay_req = self.instance_state.with_ref(|state| {
-            Message::pdelay_req(&state.default_ds, self.port_identity, pdelay_id)
+            Message::pdelay_req(
+                &state.default_ds,
+                self.port_identity,
+                pdelay_id,
+                self.config.minor_ptp_version.into(),
+            )
         });
         let message_length = match pdelay_req.serialize(&mut self.packet_buffer) {
             Ok(length) => length,
@@ -672,6 +677,7 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, Running,
         &mut self,
         log_min_delay_req_interval: Interval,
     ) -> PortActionIterator {
+        log::debug!("send_e2e_delay_request interval: {log_min_delay_req_interval:?}");
         match self.port_state {
             PortState::Slave(ref mut state) => {
                 log::debug!("Starting new delay measurement");
@@ -680,18 +686,25 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, Running,
                 let serialize_result = match self.config.protocol_version {
                     ProtocolVersion::PTPv2 => {
                         let delay_req = self.instance_state.with_ref(|state| {
-                            Message::delay_req(&state.default_ds, self.port_identity, delay_id)
+                            Message::delay_req(
+                                &state.default_ds,
+                                self.port_identity,
+                                delay_id,
+                                self.config.minor_ptp_version.into(),
+                            )
                         });
                         delay_req.serialize(&mut self.packet_buffer)
                     }
                     ProtocolVersion::PTPv1 => {
                         if self.instance_state.with_ref(|state| state.parent_ds.grandmaster_v1.is_none() ) {
-                            return actions![];
+                            log::warn!("grandmaster unknown");
+                            Ok(0)
+                        } else {
+                            let delay_req = self.instance_state.with_ref(|state| {
+                                MessageV1::delay_req(&state, self.port_identity, delay_id)
+                            });
+                            delay_req.serialize(&mut self.packet_buffer)
                         }
-                        let delay_req = self.instance_state.with_ref(|state| {
-                            MessageV1::delay_req(&state, self.port_identity, delay_id)
-                        });
-                        delay_req.serialize(&mut self.packet_buffer)
                     }
                 };
 
@@ -699,7 +712,7 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, Running,
                     Ok(length) => length,
                     Err(error) => {
                         log::error!("Could not serialize delay request: {:?}", error);
-                        return actions![];
+                        0
                     }
                 };
 
@@ -715,16 +728,22 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, Running,
                     .as_core_duration()
                     .mul_f64(factor);
 
-                actions![
-                    PortAction::ResetDelayRequestTimer { duration },
-                    PortAction::SendEvent {
-                        context: TimestampContext {
-                            inner: TimestampContextInner::DelayReq { id: delay_id },
-                        },
-                        data: &self.packet_buffer[..message_length],
-                        link_local: false,
-                    }
-                ]
+                if message_length > 0 {
+                    actions![
+                        PortAction::ResetDelayRequestTimer { duration },
+                        PortAction::SendEvent {
+                            context: TimestampContext {
+                                inner: TimestampContextInner::DelayReq { id: delay_id },
+                            },
+                            data: &self.packet_buffer[..message_length],
+                            link_local: false,
+                        }
+                    ]
+                } else {
+                    actions![
+                        PortAction::ResetDelayRequestTimer { duration }
+                    ]
+                }
             }
             _ => actions![],
         }
@@ -781,6 +800,10 @@ mod tests {
         fn update<C: Clock>(&mut self, _clock: &mut C) -> FilterUpdate {
             Default::default()
         }
+
+        fn current_estimates(&self) -> crate::filters::FilterEstimate {
+            unimplemented!()
+        }
     }
 
     #[test]
@@ -798,7 +821,7 @@ mod tests {
             Header {
                 two_step_flag: false,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -825,7 +848,7 @@ mod tests {
                 two_step_flag: true,
                 sequence_id: 15,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -840,7 +863,7 @@ mod tests {
             Header {
                 sequence_id: 15,
                 correction_field: TimeInterval(2000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             FollowUpMessage {
                 precise_origin_timestamp: Time::from_micros(1000).into(),
@@ -880,7 +903,7 @@ mod tests {
             Header {
                 two_step_flag: false,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -917,7 +940,7 @@ mod tests {
             Header {
                 two_step_flag: false,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -980,7 +1003,7 @@ mod tests {
             Header {
                 correction_field: TimeInterval(2000.into()),
                 sequence_id: req_header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             DelayRespMessage {
                 receive_timestamp: Time::from_micros(253).into(),
@@ -1010,7 +1033,7 @@ mod tests {
             Header {
                 two_step_flag: true,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -1062,7 +1085,7 @@ mod tests {
         let mut action = port.handle_follow_up(
             Header {
                 correction_field: TimeInterval(2000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             FollowUpMessage {
                 precise_origin_timestamp: Time::from_micros(1000).into(),
@@ -1087,7 +1110,7 @@ mod tests {
             Header {
                 correction_field: TimeInterval(2000.into()),
                 sequence_id: req_header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             DelayRespMessage {
                 receive_timestamp: Time::from_micros(1255).into(),
@@ -1127,7 +1150,7 @@ mod tests {
             Header {
                 sequence_id: 15,
                 correction_field: TimeInterval(2000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             FollowUpMessage {
                 precise_origin_timestamp: Time::from_micros(10).into(),
@@ -1144,7 +1167,7 @@ mod tests {
                 two_step_flag: true,
                 sequence_id: 15,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -1183,7 +1206,7 @@ mod tests {
                 two_step_flag: true,
                 sequence_id: 15,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -1199,7 +1222,7 @@ mod tests {
             Header {
                 sequence_id: 14,
                 correction_field: TimeInterval(2000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             FollowUpMessage {
                 precise_origin_timestamp: Time::from_micros(10).into(),
@@ -1215,7 +1238,7 @@ mod tests {
             Header {
                 sequence_id: 15,
                 correction_field: TimeInterval(2000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             FollowUpMessage {
                 precise_origin_timestamp: Time::from_micros(10).into(),
@@ -1244,7 +1267,7 @@ mod tests {
                 two_step_flag: true,
                 sequence_id: 14,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -1261,7 +1284,7 @@ mod tests {
                 two_step_flag: true,
                 sequence_id: 15,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -1277,7 +1300,7 @@ mod tests {
             Header {
                 sequence_id: 15,
                 correction_field: TimeInterval(2000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             FollowUpMessage {
                 precise_origin_timestamp: Time::from_micros(1000).into(),
@@ -1314,7 +1337,7 @@ mod tests {
             Header {
                 two_step_flag: false,
                 correction_field: TimeInterval(1000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             SyncMessage {
                 origin_timestamp: Time::from_micros(0).into(),
@@ -1378,7 +1401,7 @@ mod tests {
             Header {
                 correction_field: TimeInterval(2000.into()),
                 sequence_id: req_header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             DelayRespMessage {
                 receive_timestamp: Time::from_micros(353).into(),
@@ -1398,7 +1421,7 @@ mod tests {
             Header {
                 correction_field: TimeInterval(2000.into()),
                 sequence_id: req_header.sequence_id.wrapping_sub(1),
-                ..Default::default()
+                ..Header::new(1)
             },
             DelayRespMessage {
                 receive_timestamp: Time::from_micros(353).into(),
@@ -1415,7 +1438,7 @@ mod tests {
             Header {
                 correction_field: TimeInterval(2000.into()),
                 sequence_id: req_header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             DelayRespMessage {
                 receive_timestamp: Time::from_micros(253).into(),
@@ -1482,7 +1505,7 @@ mod tests {
         let mut actions = port.handle_peer_delay_response(
             Header {
                 correction_field: TimeInterval(2000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             PDelayRespMessage {
                 request_receive_timestamp: Time::from_micros(100).into(),
@@ -1549,7 +1572,7 @@ mod tests {
                 two_step_flag: true,
                 correction_field: TimeInterval(1000.into()),
                 sequence_id: req.header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             PDelayRespMessage {
                 request_receive_timestamp: Time::from_micros(101).into(),
@@ -1565,7 +1588,7 @@ mod tests {
             Header {
                 correction_field: TimeInterval(1000.into()),
                 sequence_id: req.header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             PDelayRespFollowUpMessage {
                 response_origin_timestamp: Time::from_micros(103).into(),
@@ -1630,7 +1653,7 @@ mod tests {
             Header {
                 correction_field: TimeInterval(1000.into()),
                 sequence_id: req.header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             PDelayRespFollowUpMessage {
                 response_origin_timestamp: Time::from_micros(103).into(),
@@ -1646,7 +1669,7 @@ mod tests {
                 two_step_flag: true,
                 correction_field: TimeInterval(1000.into()),
                 sequence_id: req.header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             PDelayRespMessage {
                 request_receive_timestamp: Time::from_micros(101).into(),
@@ -1713,7 +1736,7 @@ mod tests {
             Header {
                 correction_field: TimeInterval(2000.into()),
                 sequence_id: req.header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             PDelayRespMessage {
                 request_receive_timestamp: Time::from_micros(100).into(),
@@ -1743,7 +1766,7 @@ mod tests {
                     port_number: 5,
                 },
                 correction_field: TimeInterval(2000.into()),
-                ..Default::default()
+                ..Header::new(1)
             },
             PDelayRespMessage {
                 request_receive_timestamp: Time::from_micros(100).into(),
@@ -1786,7 +1809,7 @@ mod tests {
             Header {
                 correction_field: TimeInterval(2000.into()),
                 sequence_id: req.header.sequence_id,
-                ..Default::default()
+                ..Header::new(1)
             },
             PDelayRespMessage {
                 request_receive_timestamp: Time::from_micros(100).into(),
