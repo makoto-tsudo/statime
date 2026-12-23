@@ -10,7 +10,7 @@ use static_cell::StaticCell;
 use statime::{
     config::{
         AcceptAnyMaster, ClockIdentity, ClockQuality, DelayMechanism, InstanceConfig, PortConfig,
-        PtpMinorVersion, SdoId, TimePropertiesDS, TimeSource,
+        ProtocolVersion, PtpMinorVersion, SdoId, TimePropertiesDS, TimeSource,
     },
     filters::KalmanFilter,
     port::{InBmca, NoForwardedTLVs, PortAction, PortActionIterator, Running, TimestampContext},
@@ -305,6 +305,7 @@ pub fn setup_statime(
         master_only: false,
         delay_asymmetry: Duration::ZERO,
         minor_ptp_version: PtpMinorVersion::One,
+        protocol_version: ProtocolVersion::PTPv1,
     };
 
     let ptp_port = ptp_instance.add_port(port_config, Default::default(), ptp_clock, rng);
