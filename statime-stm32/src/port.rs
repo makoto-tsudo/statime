@@ -130,7 +130,11 @@ impl Port {
                         port: 319,
                     };
                     match send(net, self.event_socket, &TO, data) {
-                        Ok(pid) => unwrap!(self.packet_id_sender.try_send((context, pid)).ok()),
+                        Ok(pid) => {
+                            if self.packet_id_sender.try_send((context, pid)).is_err() {
+                                defmt::error!("Too many outstanding send timestamps, dropping one");
+                            }
+                        }
                         Err(e) => {
                             defmt::error!("Failed to send event packet, because: {}", e)
                         }

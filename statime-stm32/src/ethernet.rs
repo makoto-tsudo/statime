@@ -13,7 +13,7 @@ use smoltcp::{
     wire::{EthernetAddress, IpAddress, IpCidr, Ipv4Address},
 };
 use stm32_eth::{
-    dma::{EthernetDMA, PacketId, PacketIdNotFound, RxRingEntry, TxRingEntry},
+    dma::{EthernetDMA, PacketId, RxRingEntry, TxRingEntry},
     mac,
     mac::{EthernetMACWithMii, MdcPin, MdioPin},
     ptp::Timestamp,
@@ -22,9 +22,16 @@ use stm32f7xx_hal::signature::Uid;
 
 use super::{Monotonic, Systick};
 
+/// Number of DMA descriptors (and thus packet buffers) per direction
+///
+/// Timestamps are stored in the descriptors, and are lost once a descriptor is
+/// reused. So this needs to be large enough to hold all packets that get
+/// handled before the timestamp is read.
+const RING_SIZE: usize = 8;
+
 pub struct DmaResources {
-    pub rx_ring: [RxRingEntry; 2],
-    pub tx_ring: [TxRingEntry; 2],
+    pub rx_ring: [RxRingEntry; RING_SIZE],
+    pub tx_ring: [TxRingEntry; RING_SIZE],
 }
 
 impl DmaResources {
@@ -34,8 +41,8 @@ impl DmaResources {
     )]
     pub const fn new() -> Self {
         Self {
-            rx_ring: [RxRingEntry::new(), RxRingEntry::new()],
-            tx_ring: [TxRingEntry::new(), TxRingEntry::new()],
+            rx_ring: [const { RxRingEntry::new() }; RING_SIZE],
+            tx_ring: [const { TxRingEntry::new() }; RING_SIZE],
         }
     }
 }
@@ -164,11 +171,15 @@ pub fn setup_dhcp_socket(socket_set: &mut SocketSet) -> SocketHandle {
     socket_set.add(dhcp_socket)
 }
 
+/// Receive a packet and its receive timestamp
+///
+/// The timestamp is `None` if it was not recorded, or is already overwritten by
+/// newer packets.
 pub async fn recv_slice(
     net: &mut impl Mutex<T = NetworkStack>,
     socket: SocketHandle,
     buffer: &mut [u8],
-) -> Result<(usize, Timestamp), RecvError> {
+) -> Result<(usize, Option<Timestamp>), RecvError> {
     poll_fn(|cx| {
         let result = net.lock(|net| {
             // Get next packet (if any)
@@ -178,11 +189,7 @@ pub async fn recv_slice(
 
             // Get the timestamp
             let packet_id = PacketId::from(meta.meta);
-            let timestamp = match net.dma.rx_timestamp(&packet_id) {
-                Ok(Some(ts)) => ts,
-                Ok(None) => return Err(RecvError::NoTimestampRecorded),
-                Err(e) => return Err(e.into()),
-            };
+            let timestamp = net.dma.rx_timestamp(&packet_id).ok().flatten();
 
             // Return the buffer length and timestamp
             Ok((len, timestamp))
@@ -201,14 +208,6 @@ pub async fn recv_slice(
 pub enum RecvError {
     Exhausted,
     Truncated,
-    PacketIdNotFound(PacketIdNotFound),
-    NoTimestampRecorded,
-}
-
-impl From<PacketIdNotFound> for RecvError {
-    fn from(value: PacketIdNotFound) -> Self {
-        Self::PacketIdNotFound(value)
-    }
 }
 
 impl From<udp::RecvError> for RecvError {

@@ -319,8 +319,8 @@ mod app {
     ///
     /// This waits for new packet IDs of send packets for which a timestamp
     /// should be collected and fetches them from the ethernet peripheral. In
-    /// case the packet ID is not known yet it will retry a few times to handle
-    /// the case where a packet is not send directly (e.g. because ARP is
+    /// case the packet ID is not known yet it will retry for a short time to
+    /// handle the case where a packet is not send directly (e.g. because ARP is
     /// fetching the receivers mac address).
     #[task(shared = [net, ptp_port, tx_waker], priority = 0)]
     async fn tx_timestamp_listener(
@@ -336,28 +336,25 @@ mod app {
             // Wait for the next (smoltcp) packet id and its (statime) timestamp context
             let (timestamp_context, packet_id) = unwrap!(packet_id_receiver.recv().await.ok());
 
-            // We try a limited amount of times since the queued packet might not be sent
-            // first (e.g. in case ARP needs to run first)
-            let mut tries = 10;
+            // The packet might not have been handed to the hardware yet, so not finding it
+            // is no reason to give up immediately. But its timestamp might also be
+            // overwritten already, so only wait for a limited time. Otherwise the
+            // timestamps of later packets would be overwritten while waiting.
+            let timestamp = Systick::timeout_after(
+                10u64.millis(),
+                core::future::poll_fn(|ctx| {
+                    // Register to wake up after every tx packet has been sent
+                    tx_waker.lock(|tx_waker| tx_waker.register(ctx.waker()));
 
-            let timestamp = core::future::poll_fn(|ctx| {
-                // Register to wake up after every tx packet has been sent
-                tx_waker.lock(|tx_waker| tx_waker.register(ctx.waker()));
-
-                // Keep polling as long as we have tries left
-                match net.lock(|net| net.dma.poll_tx_timestamp(&packet_id)) {
-                    Poll::Ready(Ok(ts)) => Poll::Ready(ts),
-                    Poll::Ready(Err(_)) | Poll::Pending => {
-                        if tries > 0 {
-                            tries -= 1;
-                            Poll::Pending
-                        } else {
-                            Poll::Ready(None)
-                        }
+                    match net.lock(|net| net.dma.poll_tx_timestamp(&packet_id)) {
+                        Poll::Ready(Ok(ts)) => Poll::Ready(ts),
+                        Poll::Ready(Err(_)) | Poll::Pending => Poll::Pending,
                     }
-                }
-            })
-            .await;
+                }),
+            )
+            .await
+            .ok()
+            .flatten();
 
             match timestamp {
                 Some(timestamp) => ptp_port.lock(|port| {
@@ -434,7 +431,12 @@ mod app {
             // Inform statime about the new packet
             port.lock(|port| {
                 if IS_EVENT {
-                    port.handle_event_receive(data, stm_time_to_statime(timestamp), net);
+                    match timestamp {
+                        Some(timestamp) => {
+                            port.handle_event_receive(data, stm_time_to_statime(timestamp), net)
+                        }
+                        None => defmt::error!("No receive timestamp, dropping event packet"),
+                    }
                 } else {
                     port.handle_general_receive(data, net);
                 };
