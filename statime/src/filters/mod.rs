@@ -30,6 +30,11 @@ pub struct FilterEstimate {
     /// Estimate of packet propagation delay, see also (IEEE 1588-2019 section
     /// 8.2.2.4)
     pub mean_delay: Duration,
+    /// Standard deviation of `offset_from_master`, if the filter knows it.
+    ///
+    /// This is large until both the offset and the delay have been measured.
+    /// Before that, the estimates above mean little.
+    pub offset_uncertainty: Option<Duration>,
 }
 
 /// A filter for post-processing time measurements.

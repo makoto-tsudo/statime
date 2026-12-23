@@ -18,6 +18,11 @@ use crate::{
     status::{set_status, Status},
 };
 
+/// The offset from the master is only reported when its standard deviation is below
+/// this. The filter starts with a millisecond, and only gets below this with
+/// measurements of both the offset and the network delay.
+const MAX_UNCERTAINTY_US: i64 = 50;
+
 /// Why [`run`] could not start
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupError {
@@ -86,8 +91,11 @@ pub async fn run<A: AcceptableMasterList>(
             grandmaster: instance.parent_ds().grandmaster_identity,
             offset_from_master: port
                 .port_current_ds_contribution()
-                // The filter reports zero for both until it has measurements
-                .filter(|estimate| estimate.mean_delay != Duration::ZERO)
+                .filter(|estimate| {
+                    estimate.offset_uncertainty.is_some_and(|uncertainty| {
+                        uncertainty < Duration::from_micros(MAX_UNCERTAINTY_US)
+                    })
+                })
                 .map(|estimate| estimate.offset_from_master),
         }));
 

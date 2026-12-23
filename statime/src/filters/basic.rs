@@ -168,6 +168,7 @@ impl Filter for BasicFilter {
         super::FilterEstimate {
             offset_from_master: self.last_offset,
             mean_delay: self.last_delay,
+            offset_uncertainty: None,
         }
     }
 }

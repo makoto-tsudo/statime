@@ -630,6 +630,9 @@ impl Filter for KalmanFilter {
         FilterEstimate {
             offset_from_master: Duration::from_seconds(self.running_filter.offset()),
             mean_delay: Duration::from_seconds(self.running_filter.mean_delay()),
+            offset_uncertainty: Some(Duration::from_seconds(
+                self.running_filter.offset_uncertainty(&self.config),
+            )),
         }
     }
 }
@@ -794,6 +797,87 @@ impl KalmanFilter {
 mod tests {
     use super::*;
     use crate::Clock;
+
+    /// A clock that runs 30 ppm fast without correction
+    struct FastClock {
+        seconds: f64,
+        ppm: f64,
+    }
+
+    impl Clock for FastClock {
+        type Error = core::convert::Infallible;
+
+        fn now(&self) -> Time {
+            Time::from_nanos((self.seconds * 1e9) as u64)
+        }
+
+        fn step_clock(&mut self, offset: Duration) -> Result<Time, Self::Error> {
+            self.seconds += offset.seconds();
+            Ok(self.now())
+        }
+
+        fn set_frequency(&mut self, ppm: f64) -> Result<Time, Self::Error> {
+            self.ppm = ppm;
+            Ok(self.now())
+        }
+
+        fn set_properties(
+            &mut self,
+            _time_properties_ds: &crate::config::TimePropertiesDS,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    /// Follow a master for 30 seconds. Returns the last uncertainty, after checking
+    /// that the estimated offset was right whenever the uncertainty was low.
+    fn follow_master(measure_delay: bool) -> f64 {
+        const DELAY: f64 = 5e-6;
+        let mut clock = FastClock {
+            seconds: 1000.0,
+            ppm: 0.0,
+        };
+        let mut master = 2000.0;
+        let mut filter = KalmanFilter::new(Default::default());
+        let mut uncertainty = f64::INFINITY;
+        for i in 0..120 {
+            master += 0.25;
+            clock.seconds += 0.25 * (1.0 + (clock.ppm + 30.0) * 1e-6);
+            let sync = Measurement {
+                event_time: clock.now(),
+                offset: None,
+                delay: None,
+                peer_delay: None,
+                raw_sync_offset: Some(Duration::from_seconds(clock.seconds - master + DELAY)),
+                raw_delay_offset: None,
+            };
+            filter.measurement(sync, &mut clock);
+            if measure_delay && i % 4 == 2 {
+                let delay = Measurement {
+                    event_time: clock.now(),
+                    raw_sync_offset: None,
+                    raw_delay_offset: Some(Duration::from_seconds(clock.seconds - master - DELAY)),
+                    ..sync
+                };
+                filter.measurement(delay, &mut clock);
+            }
+
+            let estimate = filter.current_estimates();
+            uncertainty = estimate.offset_uncertainty.unwrap().seconds();
+            if uncertainty < 50e-6 {
+                let error = estimate.offset_from_master.seconds() - (clock.seconds - master);
+                assert!(error.abs() < 50e-6, "off by {error} s in step {i}");
+            }
+        }
+        uncertainty
+    }
+
+    #[test]
+    fn uncertainty_tells_when_offset_is_known() {
+        assert!(follow_master(true) < 10e-6);
+        // The delay can not be told from the offset
+        assert!(follow_master(false) > 500e-6);
+    }
 
     #[derive(Default)]
     struct TestClock {

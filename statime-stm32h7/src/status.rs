@@ -15,8 +15,9 @@ pub struct Status {
     pub grandmaster: ClockIdentity,
     /// Estimate of how far this clock is ahead of the master.
     ///
-    /// Only available as slave, and once both this and the network delay have been
-    /// measured. So it is `None` again after changing to another master.
+    /// Only available as slave, and once enough measurements of both this and the
+    /// network delay have made it accurate to some 10 microseconds. So it is `None`
+    /// again after changing to another master.
     pub offset_from_master: Option<Duration>,
 }
 
