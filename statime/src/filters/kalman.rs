@@ -549,6 +549,11 @@ impl Filter for KalmanFilter {
         if !self.running_filter.after_filter_time(m.event_time) {
             return super::FilterUpdate::default();
         }
+        // When the clock is stepped back while a measurement is under way, that ends up
+        // in the future. With it, the filter would ignore everything until then.
+        if m.event_time > clock.now() {
+            return super::FilterUpdate::default();
+        }
 
         self.measurement_error_estimator.absorb_measurement(
             m,
@@ -877,6 +882,69 @@ mod tests {
         assert!(follow_master(true) < 10e-6);
         // The delay can not be told from the offset
         assert!(follow_master(false) > 500e-6);
+    }
+
+    /// The answer to a delay request sent before the clock was stepped back should not
+    /// keep the filter from following the master
+    #[test]
+    fn measurement_from_before_step_back() {
+        const DELAY: f64 = 5e-6;
+        const STEP: f64 = 600.0;
+        // The master can receive the request before or after its time changes
+        for received_after_change in [false, true] {
+            let mut clock = FastClock {
+                seconds: 2000.0,
+                ppm: 0.0,
+            };
+            let mut master = 2000.0;
+            let mut filter = KalmanFilter::new(Default::default());
+            for i in 0..240 {
+                master += 0.25;
+                clock.seconds += 0.25 * (1.0 + (clock.ppm + 30.0) * 1e-6);
+
+                let mut send_time = clock.now();
+                let mut raw_delay_offset = clock.seconds - master - DELAY;
+                if i == 120 {
+                    master -= STEP;
+                    if received_after_change {
+                        raw_delay_offset += STEP;
+                    }
+                }
+
+                let sync = Measurement {
+                    event_time: clock.now(),
+                    offset: None,
+                    delay: None,
+                    peer_delay: None,
+                    raw_sync_offset: Some(Duration::from_seconds(clock.seconds - master + DELAY)),
+                    raw_delay_offset: None,
+                };
+                filter.measurement(sync, &mut clock);
+
+                if i != 120 {
+                    send_time = clock.now();
+                    raw_delay_offset = clock.seconds - master - DELAY;
+                }
+                if i % 4 == 0 {
+                    let delay = Measurement {
+                        event_time: send_time,
+                        raw_sync_offset: None,
+                        raw_delay_offset: Some(Duration::from_seconds(raw_delay_offset)),
+                        ..sync
+                    };
+                    filter.measurement(delay, &mut clock);
+                }
+
+                // Stepping the clock involves some rounding
+                let soon = clock.now() + Duration::from_millis(1);
+                assert!(
+                    filter.running_filter.after_filter_time(soon),
+                    "filter is ahead of the clock in step {i}"
+                );
+            }
+            let error = clock.seconds - master;
+            assert!(error.abs() < 10e-6, "off by {error} s");
+        }
     }
 
     #[derive(Default)]
