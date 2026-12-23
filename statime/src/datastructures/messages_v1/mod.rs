@@ -33,6 +33,10 @@ pub fn is_compatible(buffer: &[u8]) -> bool {
     (buffer.len() >= 2) && (buffer[0] == 0) && (buffer[1] == 1)
 }
 
+/// Checks whether a PTPv1 message is a management message, which are not supported
+pub(crate) fn is_management(buffer: &[u8]) -> bool {
+    buffer.get(32) == Some(&0x04)
+}
 
 /// Type of message, used to differentiate low-delay and other messages.
 /// `Event` is low-delay.

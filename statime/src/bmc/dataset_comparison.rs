@@ -3,7 +3,9 @@
 use core::cmp::Ordering;
 
 use crate::datastructures::{
-    common::{ClockIdentity, ClockQuality, PortIdentity, V2_COMPAT_PRIORITY2},
+    common::{
+        ClockIdentity, ClockQuality, GrandmasterPropertiesV1, PortIdentity, V2_COMPAT_PRIORITY2,
+    },
     datasets::InternalDefaultDS,
     messages::AnnounceMessage, messages_v1,
 };
@@ -74,6 +76,39 @@ impl ComparisonDataset {
             identity_of_senders: data.clock_identity,
             identity_of_receiver: PortIdentity {
                 clock_identity: data.clock_identity,
+                port_number: 0,
+            },
+        }
+    }
+
+    /// Like [`from_own_data`](Self::from_own_data), but for comparing with clocks
+    /// known via PTPv1.
+    ///
+    /// PTPv1 can not transfer all of our properties. Others only see what remains of
+    /// them, so we should not consider ourselves to be better than that. Otherwise two
+    /// clocks could both consider themselves the best master.
+    pub(crate) fn from_own_data_v1(data: &InternalDefaultDS) -> Self {
+        let announced = GrandmasterPropertiesV1::from_v2(
+            data.clock_identity,
+            data.clock_quality,
+            data.priority_1,
+        );
+        let identity = ClockIdentity::from_mac_address(announced.clock_uuid);
+
+        Self {
+            gm_priority_1: if announced.preferred {
+                announced.v2_priority_1()
+            } else {
+                // Can be worse than what others see, to prefer them over us
+                data.priority_1
+            },
+            gm_identity: identity,
+            gm_clock_quality: announced.v2_clock_quality(),
+            gm_priority_2: data.priority_2.max(V2_COMPAT_PRIORITY2),
+            steps_removed: 0,
+            identity_of_senders: identity,
+            identity_of_receiver: PortIdentity {
+                clock_identity: identity,
                 port_number: 0,
             },
         }
@@ -184,7 +219,7 @@ impl DatasetOrdering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datastructures::common::ClockAccuracy;
+    use crate::{config::InstanceConfig, datastructures::common::ClockAccuracy};
 
     const IDENTITY_A: ClockIdentity = ClockIdentity([1, 1, 1, 1, 1, 1, 1, 1]);
     const IDENTITY_B: ClockIdentity = ClockIdentity([2, 2, 2, 2, 2, 2, 2, 2]);
@@ -192,6 +227,72 @@ mod tests {
 
     fn get_default_test_pair() -> (ComparisonDataset, ComparisonDataset) {
         Default::default()
+    }
+
+    /// Two clocks that only know each other via PTPv1 should never both consider
+    /// themselves the best master
+    #[test]
+    fn v1_has_one_best_master() {
+        let mut clocks = std::vec::Vec::new();
+        for priority_1 in [0, 10, 63, 64, 100, 127, 128, 200, 255] {
+            for priority_2 in [10, 128, 200] {
+                for clock_class in [6, 248, 255] {
+                    for clock_accuracy in [ClockAccuracy::NS1, ClockAccuracy::Unknown] {
+                        clocks.push((
+                            priority_1,
+                            priority_2,
+                            ClockQuality {
+                                clock_class,
+                                clock_accuracy,
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        let own_data = |number, (priority_1, priority_2, clock_quality)| {
+            InternalDefaultDS::new(InstanceConfig {
+                clock_identity: ClockIdentity::from_mac_address([2, 0, 0, 0, 0, number]),
+                priority_1,
+                priority_2,
+                domain_number: 0,
+                slave_only: false,
+                sdo_id: Default::default(),
+                path_trace: false,
+                clock_quality,
+            })
+        };
+        // What others make of the Sync messages of this clock
+        let announced = |data: &InternalDefaultDS| {
+            let grandmaster = GrandmasterPropertiesV1::from_v2(
+                data.clock_identity,
+                data.clock_quality,
+                data.priority_1,
+            );
+            ComparisonDataset {
+                gm_priority_1: grandmaster.v2_priority_1(),
+                gm_identity: data.clock_identity,
+                gm_clock_quality: grandmaster.v2_clock_quality(),
+                gm_priority_2: V2_COMPAT_PRIORITY2,
+                steps_removed: 0,
+                identity_of_senders: data.clock_identity,
+                identity_of_receiver: Default::default(),
+            }
+        };
+
+        for &a in &clocks {
+            for &b in &clocks {
+                let (a, b) = (own_data(1, a), own_data(2, b));
+                let a_is_best = ComparisonDataset::from_own_data_v1(&a).compare(&announced(&b));
+                let b_is_best = ComparisonDataset::from_own_data_v1(&b).compare(&announced(&a));
+                assert!(
+                    a_is_best != DatasetOrdering::Better || b_is_best != DatasetOrdering::Better,
+                    "{a:?} {b:?}"
+                );
+            }
+        }
     }
 
     #[test]

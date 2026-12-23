@@ -66,6 +66,20 @@ impl<A> Bmca<A> {
             .max_by(BestAnnounceMessage::compare)
     }
 
+    /// Our own dataset (D0), in the form that can be compared to `best`
+    fn own_dataset(
+        own_data: &InternalDefaultDS,
+        best: &Option<BestAnnounceMessage>,
+    ) -> ComparisonDataset {
+        match best {
+            Some(BestAnnounceMessage {
+                announcement: MasterAnnouncement::PTPv1(_),
+                ..
+            }) => ComparisonDataset::from_own_data_v1(own_data),
+            _ => ComparisonDataset::from_own_data(own_data),
+        }
+    }
+
     fn compare_d0_best(
         d0: &ComparisonDataset,
         opt_best: Option<BestAnnounceMessage>,
@@ -130,7 +144,7 @@ impl<A> Bmca<A> {
         own_data: &InternalDefaultDS,
         best_port_announce_message: Option<BestAnnounceMessage>,
     ) -> RecommendedState {
-        let d0 = ComparisonDataset::from_own_data(own_data);
+        let d0 = Self::own_dataset(own_data, &best_port_announce_message);
 
         match Self::compare_d0_best(&d0, best_port_announce_message) {
             MessageComparison::Better => RecommendedState::M1(*own_data),
@@ -144,7 +158,7 @@ impl<A> Bmca<A> {
         best_global_announce_message: Option<BestAnnounceMessage>,
         best_port_announce_message: Option<BestAnnounceMessage>,
     ) -> RecommendedState {
-        let d0 = ComparisonDataset::from_own_data(own_data);
+        let d0 = Self::own_dataset(own_data, &best_global_announce_message);
 
         match Self::compare_d0_best(&d0, best_global_announce_message) {
             MessageComparison::Better => RecommendedState::M2(*own_data),

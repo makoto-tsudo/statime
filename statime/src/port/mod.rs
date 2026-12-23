@@ -34,6 +34,7 @@ use crate::{
     ptp_instance::{PtpInstanceState, PtpInstanceStateMutex},
     time::{Duration, Time},
 };
+use crate::datastructures::messages_v1;
 use crate::datastructures::messages_v1::Message as MessageV1;
 use crate::datastructures::messages_v1::MessageBody as MessageBodyV1;
 
@@ -489,6 +490,10 @@ impl<'a, A: AcceptableMasterList, C: Clock, F: Filter, R: Rng, S: PtpInstanceSta
             // do not spam with parse error in mixed-version PTPv1+v2 networks
             return ControlFlow::Break(actions![]);
         }
+        if messages_v1::is_management(data) {
+            // not an error, but also nothing we can do anything with
+            return ControlFlow::Break(actions![]);
+        }
         let message = match MessageV1::deserialize(data) {
             Ok(message) => message,
             Err(error) => {
@@ -496,8 +501,11 @@ impl<'a, A: AcceptableMasterList, C: Clock, F: Filter, R: Rng, S: PtpInstanceSta
                 return ControlFlow::Break(actions![]);
             }
         };
-        // TODO: add PTPv1 domain to config and compare here
-        // otherwise strange things will happen in multi-domain PTP network (e.g. Dante with pull up/down)
+        // Other subdomains have their own time (e.g. Dante with pull up/down)
+        // TODO: make the PTPv1 subdomain configurable
+        if message.header.subdomain != messages_v1::Header::default().subdomain {
+            return ControlFlow::Break(actions![]);
+        }
         ControlFlow::Continue(message)
     }
 
@@ -794,8 +802,8 @@ mod tests {
     use super::*;
     use crate::{
         config::{
-            AcceptAnyMaster, ClockQuality, DelayMechanism, InstanceConfig, PtpMinorVersion,
-            TimePropertiesDS,
+            AcceptAnyMaster, ClockIdentity, ClockQuality, DelayMechanism, InstanceConfig,
+            PtpMinorVersion, TimePropertiesDS,
         },
         datastructures::datasets::{InternalDefaultDS, InternalParentDS, PathTraceDS},
         filters::BasicFilter,
@@ -913,6 +921,39 @@ mod tests {
 
         let (port, _) = port.end_bmca();
         port
+    }
+
+    #[test]
+    fn test_v1_ignores_other_subdomains() {
+        let state = setup_test_state();
+        let mut port = setup_test_port(&state);
+        port.config.protocol_version = ProtocolVersion::PTPv1;
+
+        let mut sync = [0; MAX_DATA_LEN];
+        let length = MessageV1::sync(
+            &state.borrow(),
+            PortIdentity {
+                clock_identity: ClockIdentity::from_mac_address([2, 0, 0, 0, 0, 1]),
+                port_number: 1,
+            },
+            0,
+            Interval::from_log_2(0),
+        )
+        .serialize(&mut sync)
+        .unwrap();
+
+        // A Sync that is used restarts the timeout
+        assert!(matches!(
+            port.handle_event_receive(&sync[..length], Time::from_micros(1))
+                .next(),
+            Some(PortAction::ResetAnnounceReceiptTimer { .. })
+        ));
+
+        sync[4..9].copy_from_slice(b"_ALT1");
+        assert!(port
+            .handle_event_receive(&sync[..length], Time::from_micros(1))
+            .next()
+            .is_none());
     }
 
     pub(super) fn setup_test_state() -> RefCell<PtpInstanceState> {
