@@ -611,6 +611,20 @@ mod tests {
         };
         assert_eq!(state.delay_state, DelayState::Empty);
 
+        // The largest possible distance from the grandmaster does not overflow
+        let mut actions = master.handle_sync_timer();
+        actions.next();
+        let Some(PortAction::SendEvent { data, .. }) = actions.next() else {
+            panic!("Unexpected action");
+        };
+        let mut sync = [0; MAX_DATA_LEN];
+        let length = data.len();
+        sync[..length].copy_from_slice(data);
+        drop(actions);
+        sync[90..92].copy_from_slice(&u16::MAX.to_be_bytes());
+        drop(slave.handle_event_receive(&sync[..length], Time::from_micros(300)));
+        assert_eq!(slave_state.borrow().current_ds.steps_removed, u16::MAX);
+
         // Requests from other subdomains are not ours to answer
         request[4..20].copy_from_slice(b"_ALT1\0\0\0\0\0\0\0\0\0\0\0");
         assert!(master

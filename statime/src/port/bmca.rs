@@ -41,7 +41,8 @@ impl<A: AcceptableMasterList, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMu
                 let time_properties_ds = &mut state.time_properties_ds;
                 let path_trace_ds = &mut state.path_trace_ds;
 
-                current_ds.steps_removed = announce.steps_removed + 1;
+                // Not checked yet, so this can be any value from the network
+                current_ds.steps_removed = announce.steps_removed.saturating_add(1);
 
                 parent_ds.parent_port_identity = announce.header.source_port_identity;
                 parent_ds.grandmaster_identity = announce.grandmaster_identity;
@@ -127,7 +128,8 @@ impl<A: AcceptableMasterList, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMu
                 let time_properties_ds = &mut state.time_properties_ds;
                 let _path_trace_ds = &mut state.path_trace_ds;
 
-                current_ds.steps_removed = body.local_steps_removed + 1;
+                // Not checked yet, so this can be any value from the network
+                current_ds.steps_removed = body.local_steps_removed.saturating_add(1);
 
                 parent_ds.parent_port_identity = PortIdentity::from_v1_header(&message.header);
                 parent_ds.grandmaster_identity = ClockIdentity::from_mac_address(body.grandmaster.clock_uuid);
