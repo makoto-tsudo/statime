@@ -340,7 +340,10 @@ impl InnerFilter {
 
     fn absorb_offset_steer(&mut self, steer: f64) {
         self.state = self.state + Vector::new_vector([steer, 0., 0.]);
-        self.filter_time += Duration::from_seconds(steer);
+        // An estimate slightly above the time of the clock would put this before the
+        // start of the timescale, which can not be represented.
+        let since_start = self.filter_time - Time::default();
+        self.filter_time += Duration::from_seconds(steer).max(-since_start);
     }
 
     fn predict<const N: usize>(
@@ -546,6 +549,18 @@ impl Filter for KalmanFilter {
         m: Measurement,
         clock: &mut C,
     ) -> super::FilterUpdate {
+        // A clock can be stepped by less than was asked for, as its range is limited.
+        // Start over when that leaves the filter ahead of the clock, as it would ignore
+        // everything until the clock gets there. Rounding can put it slightly ahead.
+        if !self
+            .running_filter
+            .after_filter_time(clock.now() + Duration::from_millis(1))
+        {
+            log::info!("Filter is ahead of the clock, resetting");
+            self.running_filter = BaseFilter::new();
+            self.wander_filter = BaseFilter::new();
+        }
+
         if !self.running_filter.after_filter_time(m.event_time) {
             return super::FilterUpdate::default();
         }
@@ -803,10 +818,15 @@ mod tests {
     use super::*;
     use crate::Clock;
 
-    /// A clock that runs 30 ppm fast without correction
+    /// A clock that runs 30 ppm fast without correction, and like the one of the STM32
+    /// can only be set to a limited range of times
     struct FastClock {
         seconds: f64,
         ppm: f64,
+    }
+
+    impl FastClock {
+        const MAX_SECONDS: f64 = 10_000.0;
     }
 
     impl Clock for FastClock {
@@ -817,7 +837,7 @@ mod tests {
         }
 
         fn step_clock(&mut self, offset: Duration) -> Result<Time, Self::Error> {
-            self.seconds += offset.seconds();
+            self.seconds = (self.seconds + offset.seconds()).clamp(0.0, Self::MAX_SECONDS);
             Ok(self.now())
         }
 
@@ -945,6 +965,69 @@ mod tests {
             let error = clock.seconds - master;
             assert!(error.abs() < 10e-6, "off by {error} s");
         }
+    }
+
+    /// Follow a master whose time is changed by `change` before each sync. Returns how
+    /// far off the clock is in the end.
+    fn follow_changing_master(start: f64, change: impl Fn(usize, &mut f64)) -> f64 {
+        const DELAY: f64 = 5e-6;
+        let mut clock = FastClock {
+            seconds: start,
+            ppm: 0.0,
+        };
+        let mut master = start;
+        let mut filter = KalmanFilter::new(Default::default());
+        for i in 0..240 {
+            master += 0.25;
+            clock.seconds += 0.25 * (1.0 + (clock.ppm + 30.0) * 1e-6);
+            change(i, &mut master);
+
+            let sync = Measurement {
+                event_time: clock.now(),
+                offset: None,
+                delay: None,
+                peer_delay: None,
+                raw_sync_offset: Some(Duration::from_seconds(clock.seconds - master + DELAY)),
+                raw_delay_offset: None,
+            };
+            filter.measurement(sync, &mut clock);
+            if i % 4 == 0 {
+                let delay = Measurement {
+                    event_time: clock.now(),
+                    raw_sync_offset: None,
+                    raw_delay_offset: Some(Duration::from_seconds(clock.seconds - master - DELAY)),
+                    ..sync
+                };
+                filter.measurement(delay, &mut clock);
+            }
+        }
+        clock.seconds - master
+    }
+
+    /// The measured offset includes the delay, so it can be more than the time of the
+    /// clock when the master starts over at 0
+    #[test]
+    fn master_starts_over() {
+        for step in 1..20 {
+            let error = follow_changing_master(2.0, |i, master| {
+                if i == step {
+                    *master = 0.0;
+                }
+            });
+            assert!(error.abs() < 10e-6, "off by {error} s, step {step}");
+        }
+    }
+
+    /// Wrong times that the clock can not be set to should not keep the filter from
+    /// following the master afterwards
+    #[test]
+    fn time_out_of_range_of_clock() {
+        let error = follow_changing_master(1000.0, |i, master| match i {
+            100 => *master += 2.0 * FastClock::MAX_SECONDS,
+            104 => *master -= 2.0 * FastClock::MAX_SECONDS,
+            _ => {}
+        });
+        assert!(error.abs() < 10e-6, "off by {error} s");
     }
 
     #[derive(Default)]
