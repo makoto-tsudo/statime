@@ -4,9 +4,7 @@
 use defmt::unwrap;
 use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_futures::select::{select4, Either4};
 use embassy_net::{
-    udp::UdpSocket,
     wire::{IpCidr, Ipv4Addr},
     Stack, StackStorage, StaticPool,
 };
@@ -19,26 +17,19 @@ use embassy_stm32::{
 };
 use embassy_time::Timer;
 use panic_probe as _;
-use rand::{rngs::SmallRng, SeedableRng};
 use static_cell::{ConstStaticCell, StaticCell};
-use statime::{
-    config::{
-        AcceptAnyMaster, ClockIdentity, ClockQuality, DelayMechanism, InstanceConfig, PortConfig,
-        ProtocolVersion, PtpMinorVersion, SdoId, TimePropertiesDS, TimeSource,
+use statime_stm32h7::{
+    statime::{
+        config::{
+            AcceptAnyMaster, ClockIdentity, ClockQuality, DelayMechanism, InstanceConfig,
+            PortConfig, ProtocolVersion, PtpMinorVersion, SdoId, TimePropertiesDS, TimeSource,
+        },
+        filters::KalmanFilter,
+        time::{Duration, Interval},
+        PtpInstance,
     },
-    filters::KalmanFilter,
-    port::NoForwardedTLVs,
-    time::{Duration, Interval},
-    PtpInstance,
+    ClockReader, PtpClock,
 };
-
-use crate::{
-    port::{Io, TimerName, EVENT_PORT, GENERAL_PORT, PTP_MULTICAST},
-    ptp_clock::{packet_time, PtpClock},
-};
-
-mod port;
-mod ptp_clock;
 
 // Network and PTP settings
 const IP_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
@@ -60,6 +51,15 @@ type Device = Ethernet<'static, ETH, GenericPhy<Sma<'static, ETH_SMA>>>;
 #[embassy_executor::task]
 async fn net_task(mut runner: embassy_net::Runner<'static>) -> ! {
     runner.run().await
+}
+
+/// Show the time of the PTP clock once in a while
+#[embassy_executor::task]
+async fn time_task(clock: ClockReader) -> ! {
+    loop {
+        Timer::after_secs(10).await;
+        defmt::info!("PTP time: {} ns", clock.now_nanos());
+    }
 }
 
 fn clock_config() -> embassy_stm32::Config {
@@ -157,20 +157,12 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = Stack::new(STACK.init(StackStorage::new()), POOL.take(), seed);
     let iface = unwrap!(stack.add_iface_borrowed(DEVICE.init(device)));
     unwrap!(iface.add_ip_addr(IpCidr::new(IP_ADDRESS.into(), PREFIX_LENGTH)));
-    unwrap!(iface.join_multicast_group(PTP_MULTICAST));
-
-    let mut event_socket = unwrap!(UdpSocket::new(stack));
-    unwrap!(event_socket.bind(EVENT_PORT, 0));
-    let mut general_socket = unwrap!(UdpSocket::new(stack));
-    unwrap!(general_socket.bind(GENERAL_PORT, 0));
 
     spawner.spawn(unwrap!(net_task(runner)));
 
-    defmt::info!("Waiting for link up.");
-    while !iface.is_link_up() {
-        Timer::after_millis(100).await;
-    }
-    defmt::info!("Link up.");
+    // The rest of the program can use this to read the synchronized time
+    let reader = clock.reader();
+    spawner.spawn(unwrap!(time_task(reader)));
 
     // Setup statime
     let instance = PtpInstance::<KalmanFilter>::new(
@@ -187,80 +179,20 @@ async fn main(spawner: Spawner) -> ! {
         TimePropertiesDS::new_arbitrary_time(false, false, TimeSource::InternalOscillator),
     );
 
-    let port = instance.add_port(
-        PortConfig {
-            acceptable_master_list: AcceptAnyMaster,
-            delay_mechanism: DelayMechanism::E2E {
-                interval: Interval::from_log_2(0),
-            },
-            announce_interval: Interval::from_log_2(1),
-            announce_receipt_timeout: 3,
-            sync_interval: SYNC_INTERVAL,
-            master_only: false,
-            delay_asymmetry: Duration::ZERO,
-            minor_ptp_version: PtpMinorVersion::One,
-            protocol_version: PROTOCOL_VERSION,
+    let port_config = PortConfig {
+        acceptable_master_list: AcceptAnyMaster,
+        delay_mechanism: DelayMechanism::E2E {
+            interval: Interval::from_log_2(0),
         },
-        Default::default(),
-        clock,
-        SmallRng::seed_from_u64(seed),
-    );
+        announce_interval: Interval::from_log_2(1),
+        announce_receipt_timeout: 3,
+        sync_interval: SYNC_INTERVAL,
+        master_only: false,
+        delay_asymmetry: Duration::ZERO,
+        minor_ptp_version: PtpMinorVersion::One,
+        protocol_version: PROTOCOL_VERSION,
+    };
 
-    let mut io = Io::new(&event_socket, &general_socket);
-    let (mut port, actions) = port.end_bmca();
-    io.handle_actions(actions);
-    io.timers.reset(TimerName::Bmca, instance.bmca_interval());
-
-    loop {
-        let (timer, deadline) = unwrap!(io.timers.next());
-
-        match select4(
-            stack.tx_timestamp(),
-            event_socket.recv(),
-            general_socket.recv(),
-            Timer::at(deadline),
-        )
-        .await
-        {
-            Either4::First(sent) => {
-                if let Some(context) = io.take_context(sent.id) {
-                    io.handle_actions(
-                        port.handle_send_timestamp(context, packet_time(sent.timestamp)),
-                    );
-                }
-            }
-            Either4::Second(Ok((data, meta))) => match meta.meta.timestamp {
-                Some(timestamp) => {
-                    io.handle_actions(port.handle_event_receive(&data, packet_time(timestamp)))
-                }
-                None => defmt::error!("No receive timestamp, dropping event packet"),
-            },
-            Either4::Third(Ok((data, _))) => io.handle_actions(port.handle_general_receive(&data)),
-            Either4::Second(Err(e)) | Either4::Third(Err(e)) => {
-                defmt::error!("Failed to receive a packet because: {}", e)
-            }
-            Either4::Fourth(()) => {
-                io.timers.stop(timer);
-                match timer {
-                    TimerName::Announce => {
-                        io.handle_actions(port.handle_announce_timer(&mut NoForwardedTLVs))
-                    }
-                    TimerName::Sync => io.handle_actions(port.handle_sync_timer()),
-                    TimerName::DelayRequest => io.handle_actions(port.handle_delay_request_timer()),
-                    TimerName::AnnounceReceipt => {
-                        io.handle_actions(port.handle_announce_receipt_timer())
-                    }
-                    TimerName::FilterUpdate => io.handle_actions(port.handle_filter_update_timer()),
-                    TimerName::Bmca => {
-                        let mut bmca_port = port.start_bmca();
-                        instance.bmca(&mut [&mut bmca_port]);
-                        let (running_port, actions) = bmca_port.end_bmca();
-                        port = running_port;
-                        io.handle_actions(actions);
-                        io.timers.reset(TimerName::Bmca, instance.bmca_interval());
-                    }
-                }
-            }
-        }
-    }
+    let Err(e) = statime_stm32h7::run(stack, iface, clock, &instance, port_config, seed).await;
+    defmt::panic!("Failed to start PTP: {}", defmt::Debug2Format(&e));
 }

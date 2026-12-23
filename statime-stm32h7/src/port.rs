@@ -60,18 +60,15 @@ struct PendingTimestamps {
 }
 
 /// Performs the actions requested by statime
-pub struct Io<'a> {
+pub struct Io<'a, 'd> {
     pub timers: Timers,
-    event_socket: &'a UdpSocket<'static>,
-    general_socket: &'a UdpSocket<'static>,
+    event_socket: &'a UdpSocket<'d>,
+    general_socket: &'a UdpSocket<'d>,
     pending: PendingTimestamps,
 }
 
-impl<'a> Io<'a> {
-    pub fn new(
-        event_socket: &'a UdpSocket<'static>,
-        general_socket: &'a UdpSocket<'static>,
-    ) -> Self {
+impl<'a, 'd> Io<'a, 'd> {
+    pub fn new(event_socket: &'a UdpSocket<'d>, general_socket: &'a UdpSocket<'d>) -> Self {
         Self {
             timers: Timers([None; Timers::ALL.len()]),
             event_socket,
@@ -97,7 +94,7 @@ impl<'a> Io<'a> {
                 PortAction::SendGeneral { data, .. } => {
                     let to = SocketAddr::from((PTP_MULTICAST, GENERAL_PORT));
                     if let Err(e) = self.general_socket.try_send_slice(data, to) {
-                        defmt::error!("Failed to send general packet, because: {}", e);
+                        log::error!("Failed to send general packet, because: {e:?}");
                     }
                 }
                 PortAction::ResetAnnounceTimer { duration } => {
@@ -131,7 +128,7 @@ impl<'a> Io<'a> {
 
         match self.event_socket.try_send_slice(data, to) {
             Ok(()) => self.pending.contexts[id as usize % 8] = Some((id, context)),
-            Err(e) => defmt::error!("Failed to send event packet, because: {}", e),
+            Err(e) => log::error!("Failed to send event packet, because: {e:?}"),
         }
     }
 }

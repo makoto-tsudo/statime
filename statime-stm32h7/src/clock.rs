@@ -19,7 +19,27 @@ pub struct PtpClock {
     inner: eth::PtpClock<ETH>,
 }
 
+/// Reads the time of a [`PtpClock`], also while that is being used by [`run`](crate::run)
+#[derive(Clone)]
+pub struct ClockReader(eth::PtpTimeProvider<ETH>);
+
+impl ClockReader {
+    /// The current time.
+    ///
+    /// Until this clock is synchronized to a master, this counts from zero at startup.
+    /// It can jump when the clock is synchronized.
+    pub fn now(&self) -> Time {
+        Time::from_nanos(self.now_nanos())
+    }
+
+    /// The current time in nanoseconds, see [`now`](Self::now)
+    pub fn now_nanos(&self) -> u64 {
+        to_nanos(self.0.now())
+    }
+}
+
 impl PtpClock {
+    /// Use the clock returned by `Ethernet::start_ptp`
     pub fn new(inner: eth::PtpClock<ETH>) -> Self {
         // Embassy only enables receive timestamps for PTPv2, and there for Sync but not
         // for DelayReq messages. So timestamp all packets instead.
@@ -31,7 +51,12 @@ impl PtpClock {
         Self { inner }
     }
 
-    /// Output a 1 Hz square wave running on this clock, to compare it with
+    /// Get something to read the time with, while the clock itself is in use
+    pub fn reader(&self) -> ClockReader {
+        ClockReader(self.inner.time_provider())
+    }
+
+    /// Output a 1 Hz square wave running on this clock on PB5, to compare it with
     /// other clocks
     pub fn enable_pps(&self, pin: Peri<'static, PB5>) {
         // In the digital rollover mode used by embassy, 1 selects 1 Hz with a duty
@@ -49,7 +74,7 @@ impl PtpClock {
 }
 
 /// Convert the timestamp of a packet, which is in the time of the [`PtpClock`]
-pub fn packet_time(timestamp: driver::Timestamp) -> Time {
+pub(crate) fn packet_time(timestamp: driver::Timestamp) -> Time {
     Time::from_nanos(u64::from(timestamp.seconds) * NANOS_PER_SEC + u64::from(timestamp.nanos()))
 }
 
@@ -84,7 +109,7 @@ impl statime::Clock for PtpClock {
             self.inner.set_time(from_nanos(new as u64));
         });
 
-        defmt::info!("Stepped clock by {} ns", offset.nanos_rounded());
+        log::info!("Stepped clock by {} ns", offset.nanos_rounded());
 
         Ok(self.now())
     }
