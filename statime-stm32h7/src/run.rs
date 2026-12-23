@@ -8,12 +8,14 @@ use statime::{
     config::{AcceptableMasterList, PortConfig},
     filters::KalmanFilter,
     port::NoForwardedTLVs,
+    time::Duration,
     PtpInstance,
 };
 
 use crate::{
     clock::{packet_time, PtpClock},
     port::{Io, TimerName, EVENT_PORT, GENERAL_PORT, PTP_MULTICAST},
+    status::{set_status, Status},
 };
 
 /// Why [`run`] could not start
@@ -32,9 +34,10 @@ pub enum SetupError {
 /// The interface needs an IPv4 address, and the runner of the network stack has to
 /// run in another task. PTP starts once the link is up.
 ///
-/// The state of the clock, such as its current master, can be read from `instance`
-/// while this is running. Use a new instance every time, without other ports. The `seed`
-/// should be random, it is used to spread out the messages of different devices.
+/// [`ClockReader::status`](crate::ClockReader::status) tells whether the clock is
+/// synchronized, and `instance` has more details about the master. Use a new instance
+/// every time, without other ports. The `seed` should be random, it is used to spread
+/// out the messages of different devices.
 ///
 /// This takes all transmit timestamps from the network stack, so the rest of the
 /// program can not use these.
@@ -78,6 +81,16 @@ pub async fn run<A: AcceptableMasterList>(
     io.timers.reset(TimerName::Bmca, instance.bmca_interval());
 
     loop {
+        set_status(Some(Status {
+            state: port.port_ds().port_state,
+            grandmaster: instance.parent_ds().grandmaster_identity,
+            offset_from_master: port
+                .port_current_ds_contribution()
+                // The filter reports zero for both until it has measurements
+                .filter(|estimate| estimate.mean_delay != Duration::ZERO)
+                .map(|estimate| estimate.offset_from_master),
+        }));
+
         let (timer, deadline) = io.timers.next().expect("the BMCA timer is always running");
 
         match select4(

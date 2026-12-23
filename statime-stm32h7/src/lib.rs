@@ -21,6 +21,8 @@ pub use statime;
 mod clock;
 mod port;
 mod run;
+mod status;
 
 pub use clock::{ClockReader, PtpClock};
 pub use run::{run, SetupError};
+pub use status::Status;

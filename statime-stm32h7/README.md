@@ -36,7 +36,8 @@ let reader = clock.reader();
 statime_stm32h7::run(stack, iface, clock, &instance, port_config, seed).await
 ```
 
-The `reader` gives the rest of the program access to the synchronized time. The example shows the complete setup, and `src/lib.rs` lists the requirements for the memory and buffers.
+The `reader` gives the rest of the program access to the synchronized time. Its `status` tells whether the board is master or slave and how far it is off, so that the program can wait until the clock is usable.
+The example shows the complete setup, and `src/lib.rs` lists the requirements for the memory and buffers.
 Your program needs its own `memory.x` and linker arguments, see `memory.x` and `.cargo/config.toml`.
 
 ## Testing against Linux

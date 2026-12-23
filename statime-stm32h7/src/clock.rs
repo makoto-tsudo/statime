@@ -12,6 +12,8 @@ use statime::{
     time::{Duration, Time},
 };
 
+use crate::status::{self, Status};
+
 const NANOS_PER_SEC: u64 = 1_000_000_000;
 
 /// The clock in the ethernet peripheral, which also timestamps the packets
@@ -36,6 +38,18 @@ impl ClockReader {
     pub fn now_nanos(&self) -> u64 {
         to_nanos(self.0.now())
     }
+
+    /// The correction currently applied to the frequency of the oscillator, in ppm.
+    /// Positive values make the clock run faster.
+    pub fn frequency(&self) -> f64 {
+        status::frequency()
+    }
+
+    /// What PTP is doing. `None` until [`run`](crate::run) has started and the link
+    /// is up.
+    pub fn status(&self) -> Option<Status> {
+        status::status()
+    }
 }
 
 impl PtpClock {
@@ -47,6 +61,9 @@ impl PtpClock {
             .ethernet_mac()
             .mactscr()
             .modify(|w| w.set_tsenall(true));
+
+        status::set_status(None);
+        status::set_frequency(0.0);
 
         Self { inner }
     }
@@ -118,6 +135,7 @@ impl statime::Clock for PtpClock {
         let addend = f64::from(self.inner.nominal_addend()) * (1.0 + ppm / 1_000_000.0);
         // This cast saturates
         self.inner.set_addend((addend + 0.5) as u32);
+        status::set_frequency(ppm);
 
         Ok(self.now())
     }

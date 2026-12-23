@@ -53,12 +53,22 @@ async fn net_task(mut runner: embassy_net::Runner<'static>) -> ! {
     runner.run().await
 }
 
-/// Show the time of the PTP clock once in a while
+/// Show the time and state of the PTP clock once in a while
 #[embassy_executor::task]
 async fn time_task(clock: ClockReader) -> ! {
     loop {
         Timer::after_secs(10).await;
         defmt::info!("PTP time: {} ns", clock.now_nanos());
+        if let Some(status) = clock.status() {
+            defmt::info!(
+                "{}, offset from master: {} ns, frequency: {} ppm",
+                defmt::Debug2Format(&status.state),
+                status
+                    .offset_from_master
+                    .map(|offset| offset.nanos_rounded() as i64),
+                clock.frequency(),
+            );
+        }
     }
 }
 
