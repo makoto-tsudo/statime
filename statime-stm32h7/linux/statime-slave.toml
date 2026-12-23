@@ -1,0 +1,27 @@
+# Linux counterpart for testing the statime-stm32h7 example: Linux is the slave, the board the master
+# See the README of statime-stm32h7 for how to use this.
+
+loglevel = "info"
+
+# Never become master, so that the board has to
+slave-only = true
+# Slave-only does not affect the comparison with other clocks. With the same priority
+# as the board, this would ignore the board if it considers itself to be better.
+priority1 = 255
+
+# Keep the system clock untouched, and synchronize a virtual clock instead
+virtual-system-clock = true
+virtual-system-clock-base = "tai"
+
+[[port]]
+# Change this to the network interface connected to the board
+interface = "eth0"
+network-mode = "ipv4"
+protocol-version = "PTPv1"
+# "none" uses software timestamps, which work with almost all network cards.
+# Change to "auto" to use hardware timestamps when available.
+hardware-clock = "none"
+# These match the settings of the board
+announce-interval = 1
+sync-interval = -2
+delay-interval = 0
