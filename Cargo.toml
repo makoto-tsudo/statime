@@ -4,7 +4,8 @@ members = [
     "statime-linux",
 ]
 exclude = [
-    "statime-stm32"
+    "statime-stm32",
+    "statime-stm32h7",
 ]
 resolver = "2"
 
