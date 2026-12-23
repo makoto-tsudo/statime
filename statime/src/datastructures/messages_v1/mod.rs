@@ -3,9 +3,9 @@ pub(crate) use sync_or_delay_req::*;
 pub(crate) use delay_resp::*;
 pub(crate) use follow_up::*;
 pub use header::*;
-use crate::PtpInstanceState;
+use crate::{config::LeapIndicator, time::{Interval, Time}, PtpInstanceState};
 
-use super::{common::{PortIdentity, WireTimestampV1}, datasets::{InternalDefaultDS, InternalParentDS}, messages::EnumConversionError, WireFormatError};
+use super::{common::{variance_v2_to_v1, v1_uuid, GrandmasterPropertiesV1, PortIdentity, WireTimestampV1, V1_DEFAULT_CLOCK_IDENTIFIER, V1_DEFAULT_STRATUM}, datasets::{InternalDefaultDS, InternalParentDS}, messages::EnumConversionError, WireFormatError};
 /* use self::{
     management::ManagementMessage,
 }; */
@@ -194,6 +194,119 @@ impl Message {
             header: header_data.header,
             body,
         })
+    }
+
+    /// Two-step sync, also carries what PTPv2 puts in the announce message
+    pub(crate) fn sync(
+        global: &PtpInstanceState,
+        port_identity: PortIdentity,
+        sequence_id: u16,
+        sync_interval: Interval,
+    ) -> Self {
+        let default_ds = &global.default_ds;
+        let parent_ds = &global.parent_ds;
+        let time_properties_ds = &global.time_properties_ds;
+
+        let is_boundary_clock = default_ds.number_ports > 1;
+        let is_grandmaster =
+            parent_ds.parent_port_identity.clock_identity == default_ds.clock_identity;
+
+        let (grandmaster, parent_port_identity) = if is_grandmaster {
+            (
+                GrandmasterPropertiesV1 {
+                    port_id: port_identity.port_number,
+                    sequence_id,
+                    is_boundary_clock,
+                    ..GrandmasterPropertiesV1::from_v2(
+                        default_ds.clock_identity,
+                        default_ds.clock_quality,
+                        default_ds.priority_1,
+                    )
+                },
+                port_identity,
+            )
+        } else {
+            (
+                // Not filled when the grandmaster is acquired via PTPv2
+                parent_ds.grandmaster_v1.unwrap_or_else(|| {
+                    GrandmasterPropertiesV1::from_v2(
+                        parent_ds.grandmaster_identity,
+                        parent_ds.grandmaster_clock_quality,
+                        parent_ds.grandmaster_priority_1,
+                    )
+                }),
+                parent_ds.parent_port_identity,
+            )
+        };
+
+        let header = Header {
+            leap59: time_properties_ds.leap_indicator == LeapIndicator::Leap59,
+            leap61: time_properties_ds.leap_indicator == LeapIndicator::Leap61,
+            ptp_boundary_clock: is_boundary_clock,
+            // a FollowUp with the precise timestamp will be sent
+            ptp_assist: true,
+            ..base_header(default_ds, port_identity, sequence_id)
+        };
+
+        Message {
+            header,
+            body: MessageBody::Sync(SyncMessage {
+                header,
+                origin_timestamp: WireTimestampV1::default(),
+                epoch_number: 0, // FIXME
+                current_utc_offset: time_properties_ds.current_utc_offset.unwrap_or(0),
+                grandmaster,
+                sync_interval: sync_interval.as_log_2(),
+                local_clock_variance: variance_v2_to_v1(
+                    default_ds.clock_quality.offset_scaled_log_variance,
+                ),
+                local_steps_removed: global.current_ds.steps_removed,
+                local_clock_stratum: V1_DEFAULT_STRATUM,
+                local_clock_identifier: V1_DEFAULT_CLOCK_IDENTIFIER,
+                parent_communication_technology: 1,
+                parent_uuid: v1_uuid(parent_port_identity.clock_identity),
+                parent_port_field: parent_port_identity.port_number,
+                estimated_master_variance: 0,
+                estimated_master_drift: 0,
+                utc_reasonable: time_properties_ds.current_utc_offset.is_some(),
+            }),
+        }
+    }
+
+    pub(crate) fn follow_up(
+        default_ds: &InternalDefaultDS,
+        port_identity: PortIdentity,
+        sync_sequence_id: u16,
+        timestamp: Time,
+    ) -> Self {
+        Message {
+            // The slave implementation matches FollowUp to Sync by the sequence
+            // id in the header, so keep it equal to associated_sequence_id
+            header: base_header(default_ds, port_identity, sync_sequence_id),
+            body: MessageBody::FollowUp(FollowUpMessage {
+                associated_sequence_id: sync_sequence_id,
+                precise_origin_timestamp: timestamp.into(),
+            }),
+        }
+    }
+
+    pub(crate) fn delay_resp(
+        default_ds: &InternalDefaultDS,
+        port_identity: PortIdentity,
+        request_header: &Header,
+        timestamp: Time,
+    ) -> Self {
+        Message {
+            header: base_header(default_ds, port_identity, request_header.sequence_id),
+            body: MessageBody::DelayResp(DelayRespMessage {
+                receive_timestamp: timestamp.into(),
+                requesting_source_communication_technology: request_header
+                    .source_communication_technology,
+                requesting_source_uuid: request_header.source_uuid,
+                requesting_source_port_id: request_header.source_port_id,
+                requesting_source_sequence_id: request_header.sequence_id,
+            }),
+        }
     }
 
     pub(crate) fn delay_req(

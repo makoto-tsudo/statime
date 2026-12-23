@@ -1,29 +1,35 @@
 use arrayvec::ArrayVec;
-use log::warn;
 
 use super::{state::PortState, ForwardedTLVProvider, Port, PortActionIterator, Running};
 use crate::{
     config::ProtocolVersion, datastructures::{
         common::{PortIdentity, Tlv, TlvSetBuilder, TlvType},
-        messages::{DelayReqMessage, Header, Message, MAX_DATA_LEN},
-    }, filters::Filter, port::{actions::TimestampContextInner, PortAction, TimestampContext}, ptp_instance::PtpInstanceStateMutex, time::Time
+        messages::{DelayReqMessage, Header, Message, MAX_DATA_LEN}, messages_v1,
+    }, filters::Filter, port::{actions::TimestampContextInner, MessageV1, PortAction, TimestampContext}, ptp_instance::PtpInstanceStateMutex, time::Time
 };
 
 impl<A, C, F: Filter, R, S: PtpInstanceStateMutex> Port<'_, Running, A, R, C, F, S> {
     pub(super) fn send_sync(&mut self) -> PortActionIterator {
-        if self.config.protocol_version==ProtocolVersion::PTPv1 {
-            // TODO
-            return actions![];
-        }
         if matches!(self.port_state, PortState::Master) {
             log::trace!("sending sync message");
 
             let seq_id = self.sync_seq_ids.generate();
-            let packet_length = match self
-                .instance_state
-                .with_ref(|state| Message::sync(&state.default_ds, self.port_identity, seq_id))
-                .serialize(&mut self.packet_buffer)
-            {
+            let serialize_result = self.instance_state.with_ref(|state| {
+                match self.config.protocol_version {
+                    ProtocolVersion::PTPv2 => {
+                        Message::sync(&state.default_ds, self.port_identity, seq_id)
+                            .serialize(&mut self.packet_buffer)
+                    }
+                    ProtocolVersion::PTPv1 => MessageV1::sync(
+                        state,
+                        self.port_identity,
+                        seq_id,
+                        self.config.sync_interval,
+                    )
+                    .serialize(&mut self.packet_buffer),
+                }
+            });
+            let packet_length = match serialize_result {
                 Ok(message) => message,
                 Err(error) => {
                     log::error!("Statime bug: Could not serialize sync: {:?}", error);
@@ -50,13 +56,19 @@ impl<A, C, F: Filter, R, S: PtpInstanceStateMutex> Port<'_, Running, A, R, C, F,
 
     pub(super) fn handle_sync_timestamp(&mut self, id: u16, timestamp: Time) -> PortActionIterator {
         if matches!(self.port_state, PortState::Master) {
-            let packet_length = match self
-                .instance_state
-                .with_ref(|state| {
-                    Message::follow_up(&state.default_ds, self.port_identity, id, timestamp)
-                })
-                .serialize(&mut self.packet_buffer)
-            {
+            let serialize_result = self.instance_state.with_ref(|state| {
+                match self.config.protocol_version {
+                    ProtocolVersion::PTPv2 => {
+                        Message::follow_up(&state.default_ds, self.port_identity, id, timestamp)
+                            .serialize(&mut self.packet_buffer)
+                    }
+                    ProtocolVersion::PTPv1 => {
+                        MessageV1::follow_up(&state.default_ds, self.port_identity, id, timestamp)
+                            .serialize(&mut self.packet_buffer)
+                    }
+                }
+            });
+            let packet_length = match serialize_result {
                 Ok(length) => length,
                 Err(error) => {
                     log::error!(
@@ -80,11 +92,6 @@ impl<A, C, F: Filter, R, S: PtpInstanceStateMutex> Port<'_, Running, A, R, C, F,
         &mut self,
         tlv_provider: &mut impl ForwardedTLVProvider,
     ) -> PortActionIterator {
-        if self.config.protocol_version==ProtocolVersion::PTPv1 {
-            // TODO
-            warn!("trying to act as master in PTPv1, not implemented yet");
-            return actions![];
-        }
         // PTPv1 does not have separate announce, master metadata is carried in Sync message
         if matches!(self.port_state, PortState::Master) && matches!(self.config.protocol_version, ProtocolVersion::PTPv2) {
             log::trace!("sending announce message");
@@ -206,6 +213,37 @@ impl<A, C, F: Filter, R, S: PtpInstanceStateMutex> Port<'_, Running, A, R, C, F,
         }
     }
 
+    pub(super) fn handle_delay_req_v1(
+        &mut self,
+        header: messages_v1::Header,
+        timestamp: Time,
+    ) -> PortActionIterator {
+        // We only serve the default subdomain, don't confuse slaves in others
+        if matches!(self.port_state, PortState::Master)
+            && header.subdomain == messages_v1::Header::default().subdomain
+        {
+            log::debug!("Received DelayReq v1");
+            let delay_resp_message = self.instance_state.with_ref(|state| {
+                MessageV1::delay_resp(&state.default_ds, self.port_identity, &header, timestamp)
+            });
+
+            let packet_length = match delay_resp_message.serialize(&mut self.packet_buffer) {
+                Ok(length) => length,
+                Err(error) => {
+                    log::error!("Could not serialize delay response v1: {:?}", error);
+                    return actions![];
+                }
+            };
+
+            actions![PortAction::SendGeneral {
+                data: &self.packet_buffer[..packet_length],
+                link_local: false,
+            }]
+        } else {
+            actions![]
+        }
+    }
+
     pub(super) fn handle_pdelay_req(
         &mut self,
         header: Header,
@@ -273,17 +311,19 @@ mod tests {
 
     use super::*;
     use crate::{
-        config::DelayMechanism,
+        bmc::bmca::Bmca,
+        config::{ClockIdentity, DelayMechanism},
         datastructures::{
             common::{PortIdentity, TimeInterval},
             datasets::PathTraceDS,
             messages::{Header, MessageBody},
         },
         port::{
-            tests::{setup_test_port, setup_test_state},
+            state::DelayState,
+            tests::{setup_test_port, setup_test_port_custom_identity, setup_test_state},
             NoForwardedTLVs,
         },
-        time::Interval,
+        time::{Duration, Interval},
     };
 
     #[test]
@@ -398,6 +438,195 @@ mod tests {
             msg_header.correction_field,
             TimeInterval(I48F16::from_bits(500))
         );
+    }
+
+    /// Drives a PTPv1 master and slave against each other over the wire format
+    #[test]
+    fn test_v1_master_with_slave() {
+        let master_id = ClockIdentity::from_mac_address([2, 0, 0, 0, 0, 1]);
+        let slave_id = ClockIdentity::from_mac_address([2, 0, 0, 0, 0, 2]);
+
+        let master_state = setup_test_state();
+        master_state.borrow_mut().default_ds.clock_identity = master_id;
+        master_state.borrow_mut().default_ds.priority_1 = 100;
+        master_state
+            .borrow_mut()
+            .parent_ds
+            .parent_port_identity
+            .clock_identity = master_id;
+        let slave_state = setup_test_state();
+        slave_state.borrow_mut().default_ds.clock_identity = slave_id;
+
+        let port_identity = |clock_identity| PortIdentity {
+            clock_identity,
+            port_number: 1,
+        };
+        let mut master = setup_test_port_custom_identity(&master_state, port_identity(master_id));
+        let mut slave = setup_test_port_custom_identity(&slave_state, port_identity(slave_id));
+        master.config.protocol_version = ProtocolVersion::PTPv1;
+        slave.config.protocol_version = ProtocolVersion::PTPv1;
+
+        master_state.borrow_mut().default_ds.number_ports = 1;
+        slave_state.borrow_mut().default_ds.number_ports = 1;
+        master.set_forced_port_state(PortState::Master);
+        // There is no separate announce message in PTPv1
+        assert!(master
+            .handle_announce_timer(&mut NoForwardedTLVs)
+            .next()
+            .is_none());
+
+        // Enough syncs to qualify as a foreign master
+        for _ in 0..3 {
+            let mut actions = master.handle_sync_timer();
+            let Some(PortAction::ResetSyncTimer { .. }) = actions.next() else {
+                panic!("Unexpected action");
+            };
+            let Some(PortAction::SendEvent {
+                data,
+                link_local: false,
+                ..
+            }) = actions.next()
+            else {
+                panic!("Unexpected action");
+            };
+            assert_eq!(data.len(), 124);
+            assert_eq!(data[32], 0);
+            assert_eq!(data[35], 1 << 3);
+            drop(slave.handle_event_receive(data, Time::from_micros(1)));
+        }
+
+        let mut slave = slave.start_bmca();
+        slave.calculate_best_local_announce_message();
+        let recommended = Bmca::<()>::calculate_recommended_state(
+            &slave_state.borrow().default_ds,
+            slave.best_local_announce_message_for_bmca(),
+            slave.best_local_announce_message_for_state(),
+            slave.state(),
+        )
+        .unwrap();
+        {
+            let state = &mut *slave_state.borrow_mut();
+            slave.set_recommended_state(
+                recommended,
+                &mut state.path_trace_ds,
+                &mut state.time_properties_ds,
+                &mut state.current_ds,
+                &mut state.parent_ds,
+                &state.default_ds,
+            );
+            assert_eq!(
+                state.parent_ds.parent_port_identity,
+                port_identity(master_id)
+            );
+            assert_eq!(state.parent_ds.grandmaster_identity, master_id);
+            assert_eq!(state.parent_ds.grandmaster_priority_1, 64);
+            assert_eq!(
+                state.parent_ds.grandmaster_clock_quality,
+                Default::default()
+            );
+            assert_eq!(state.current_ds.steps_removed, 1);
+        }
+        let (mut slave, _) = slave.end_bmca();
+        assert!(slave.is_steering());
+
+        // Sync sent at 100, received at 110
+        let mut actions = master.handle_sync_timer();
+        actions.next();
+        let Some(PortAction::SendEvent { data, context, .. }) = actions.next() else {
+            panic!("Unexpected action");
+        };
+        drop(slave.handle_event_receive(data, Time::from_micros(110)));
+        drop(actions);
+        let mut actions = master.handle_send_timestamp(context, Time::from_micros(100));
+        let Some(PortAction::SendGeneral { data, .. }) = actions.next() else {
+            panic!("Unexpected action");
+        };
+        assert_eq!(data.len(), 52);
+        assert_eq!(data[30..32], data[42..44]);
+        assert_eq!(data[44..52], [0, 0, 0, 0, 0, 1, 0x86, 0xa0]);
+        drop(slave.handle_general_receive(data));
+        drop(actions);
+
+        let PortState::Slave(ref state) = slave.port_state else {
+            panic!("Not a slave");
+        };
+        assert_eq!(state.last_raw_sync_offset, Some(Duration::from_micros(10)));
+
+        // DelayReq sent at 200, received at 220
+        let mut actions = slave.handle_delay_request_timer();
+        actions.next();
+        let Some(PortAction::SendEvent { data, context, .. }) = actions.next() else {
+            panic!("Unexpected action");
+        };
+        let mut request = [0; MAX_DATA_LEN];
+        let length = data.len();
+        request[..length].copy_from_slice(data);
+        drop(actions);
+        drop(slave.handle_send_timestamp(context, Time::from_micros(200)));
+
+        let mut actions =
+            master.handle_event_receive(&request[..length], Time::from_micros(220));
+        let Some(PortAction::SendGeneral {
+            data,
+            link_local: false,
+        }) = actions.next()
+        else {
+            panic!("Unexpected action");
+        };
+        assert_eq!(data.len(), 60);
+        assert_eq!(data[50..56], slave_id.0[..6]);
+        drop(slave.handle_general_receive(data));
+        drop(actions);
+
+        // A complete measurement leaves no delay measurement in progress
+        let PortState::Slave(ref state) = slave.port_state else {
+            panic!("Not a slave");
+        };
+        assert_eq!(state.delay_state, DelayState::Empty);
+
+        // Requests from other subdomains are not ours to answer
+        request[4..20].copy_from_slice(b"_ALT1\0\0\0\0\0\0\0\0\0\0\0");
+        assert!(master
+            .handle_event_receive(&request[..length], Time::from_micros(220))
+            .next()
+            .is_none());
+
+        // Only a master answers
+        master.set_forced_port_state(PortState::Listening);
+        assert!(master.handle_sync_timer().next().is_none());
+    }
+
+    #[test]
+    fn test_v1_sync_as_boundary_clock() {
+        let state = setup_test_state();
+        let mut port = setup_test_port(&state);
+        port.config.protocol_version = ProtocolVersion::PTPv1;
+        port.set_forced_port_state(PortState::Master);
+
+        // Grandmaster acquired via PTPv2 on another port
+        {
+            let mut state = state.borrow_mut();
+            state.default_ds.number_ports = 2;
+            state.current_ds.steps_removed = 1;
+            state.parent_ds.parent_port_identity.clock_identity =
+                ClockIdentity([1, 2, 3, 0xff, 0xfe, 4, 5, 6]);
+            state.parent_ds.grandmaster_identity = ClockIdentity([1, 2, 3, 0xff, 0xfe, 4, 5, 6]);
+            state.parent_ds.grandmaster_v1 = None;
+        }
+
+        let mut actions = port.send_sync();
+        actions.next();
+        let Some(PortAction::SendEvent { data, .. }) = actions.next() else {
+            panic!("Unexpected action");
+        };
+        let messages_v1::MessageBody::Sync(sync) = MessageV1::deserialize(data).unwrap().body
+        else {
+            panic!("Unexpected message type");
+        };
+        assert!(sync.header.ptp_boundary_clock);
+        assert_eq!(sync.grandmaster.clock_uuid, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(sync.parent_uuid, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(sync.local_steps_removed, 1);
     }
 
     #[test]

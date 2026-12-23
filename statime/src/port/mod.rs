@@ -8,7 +8,6 @@ pub use actions::{
     ForwardedTLV, ForwardedTLVProvider, NoForwardedTLVs, PortAction, PortActionIterator,
     TimestampContext,
 };
-use log::warn;
 pub use measurement::Measurement;
 use rand::Rng;
 use state::PortState;
@@ -522,11 +521,8 @@ impl<'a, A: AcceptableMasterList, C: Clock, F: Filter, R: Rng, S: PtpInstanceSta
                         let actions2 = self.handle_sync_v1(message.header, sync, timestamp);
                         actions1.concat(actions2)
                     },
-                    MessageBodyV1::DelayReq(_delay_request) => {
-                        // TODO
-                        warn!("got DelayReq, master operation not implemented yet for PTPv1");
-                        //self.handle_delay_req(message.header, delay_request, timestamp)
-                        actions![]
+                    MessageBodyV1::DelayReq(_) => {
+                        self.handle_delay_req_v1(message.header, timestamp)
                     }
                     _ => self.handle_general_internal_v1(message),
                 }

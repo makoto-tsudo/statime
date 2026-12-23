@@ -4,9 +4,9 @@ use rand::Rng;
 use super::{InBmca, MessageV1, Port, PortActionIterator, PortIdentity, Running};
 use crate::{
     bmc::{bmca::{BestAnnounceMessage, RecommendedState}, foreign_master::MasterAnnouncement},
-    config::{AcceptableMasterList, ClockQuality, LeapIndicator, TimePropertiesDS, TimeSource},
+    config::{AcceptableMasterList, LeapIndicator, TimePropertiesDS, TimeSource},
     datastructures::{
-        common::{ClockIdentity, TlvType, V2_COMPAT_PRIORITY1, V2_COMPAT_PRIORITY1_PREFERRED, V2_COMPAT_PRIORITY2},
+        common::{ClockIdentity, TlvType, V2_COMPAT_PRIORITY2},
         datasets::{InternalCurrentDS, InternalDefaultDS, InternalParentDS, PathTraceDS},
         messages::Message, MessageV,
     },
@@ -126,12 +126,8 @@ impl<A: AcceptableMasterList, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMu
 
                 parent_ds.parent_port_identity = PortIdentity::from_v1_header(&message.header);
                 parent_ds.grandmaster_identity = ClockIdentity::from_mac_address(body.grandmaster.clock_uuid);
-                parent_ds.grandmaster_clock_quality = ClockQuality {
-                    clock_class: 248, /* TODO: is it possible to fill it??? */
-                    clock_accuracy: crate::config::ClockAccuracy::Unknown, /* TODO: is it possible to fill it??? */
-                    offset_scaled_log_variance: body.grandmaster.clock_variance as u16 /* FIXME */
-                };
-                parent_ds.grandmaster_priority_1 = if body.grandmaster.preferred { V2_COMPAT_PRIORITY1_PREFERRED } else { V2_COMPAT_PRIORITY1 };
+                parent_ds.grandmaster_clock_quality = body.grandmaster.v2_clock_quality();
+                parent_ds.grandmaster_priority_1 = body.grandmaster.v2_priority_1();
                 parent_ds.grandmaster_priority_2 = V2_COMPAT_PRIORITY2;
                 parent_ds.grandmaster_v1 = Some(body.grandmaster);
 
@@ -235,6 +231,7 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, InBmca, 
                 parent_ds.grandmaster_clock_quality = defaultds.clock_quality;
                 parent_ds.grandmaster_priority_1 = defaultds.priority_1;
                 parent_ds.grandmaster_priority_2 = defaultds.priority_2;
+                parent_ds.grandmaster_v1 = None;
 
                 time_properties_ds.leap_indicator = LeapIndicator::NoLeap;
                 time_properties_ds.current_utc_offset = None;
@@ -259,6 +256,7 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, InBmca, 
                         parent_ds.grandmaster_clock_quality = message.grandmaster_clock_quality;
                         parent_ds.grandmaster_priority_1 = message.grandmaster_priority_1;
                         parent_ds.grandmaster_priority_2 = message.grandmaster_priority_2;
+                        parent_ds.grandmaster_v1 = None;
         
                         *time_properties_ds = message.time_properties();
                     },
@@ -267,13 +265,10 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, InBmca, 
 
                         parent_ds.parent_port_identity = PortIdentity::from_v1_header(&message.header);
                         parent_ds.grandmaster_identity = ClockIdentity::from_mac_address(message.grandmaster.clock_uuid);
-                        parent_ds.grandmaster_clock_quality = ClockQuality { // TODO DRY: repeated at least 3 times
-                            clock_class: 248, /* TODO: is it possible to fill it??? */
-                            clock_accuracy: crate::config::ClockAccuracy::Unknown, /* TODO: is it possible to fill it??? */
-                            offset_scaled_log_variance: message.grandmaster.clock_variance as u16 /* TODO: really? */
-                        };
-                        parent_ds.grandmaster_priority_1 = if message.grandmaster.preferred { V2_COMPAT_PRIORITY1_PREFERRED } else { V2_COMPAT_PRIORITY1 };
+                        parent_ds.grandmaster_clock_quality = message.grandmaster.v2_clock_quality();
+                        parent_ds.grandmaster_priority_1 = message.grandmaster.v2_priority_1();
                         parent_ds.grandmaster_priority_2 = V2_COMPAT_PRIORITY2;
+                        parent_ds.grandmaster_v1 = Some(message.grandmaster);
         
                         *time_properties_ds = message.time_properties();
                     },

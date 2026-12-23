@@ -9,9 +9,10 @@ impl FollowUpMessage {
         12
     }
     pub(crate) fn serialize_content(&self, buffer: &mut [u8]) -> Result<(), WireFormatError> {
-        buffer[0..2].copy_from_slice(&self.associated_sequence_id.to_be_bytes());
+        buffer[0..2].fill(0);
+        buffer[2..4].copy_from_slice(&self.associated_sequence_id.to_be_bytes());
         self.precise_origin_timestamp
-            .serialize(&mut buffer[2..10])?;
+            .serialize(&mut buffer[4..12])?;
         Ok(())
     }
     pub(crate) fn deserialize_content(buffer: &[u8]) -> Result<Self, WireFormatError> {
