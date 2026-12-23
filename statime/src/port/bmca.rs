@@ -59,17 +59,22 @@ impl<A: AcceptableMasterList, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMu
                         .find(|tlv| tlv.tlv_type == TlvType::PathTrace)
                     {
                         let clock_identity = state.default_ds.clock_identity;
-                        if tlv.value.chunks_exact(8).any(|ci| ci == clock_identity.0) {
-                            log::warn!("Clock loop detected");
-                            return true;
+
+                        let mut list = arrayvec::ArrayVec::default();
+                        for ci in tlv.value.chunks_exact(8) {
+                            if ci == clock_identity.0 {
+                                log::warn!("Clock loop detected");
+                                return true;
+                            }
+
+                            let identity = ClockIdentity(<[u8; 8]>::try_from(ci).unwrap());
+                            if list.try_push(identity).is_err() {
+                                log::warn!("PathTrace TLV too long, ignoring");
+                                return false;
+                            }
                         }
 
-                        // Cannot panic as `list` is large enough to contain up to a whole message
-                        path_trace_ds.list = tlv
-                            .value
-                            .chunks_exact(8)
-                            .map(|ci| ClockIdentity(<[u8; 8]>::try_from(ci).unwrap()))
-                            .collect();
+                        path_trace_ds.list = list;
                     }
                 }
 
@@ -219,9 +224,6 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, InBmca, 
 
         match recommended_state {
             RecommendedState::M1(defaultds) | RecommendedState::M2(defaultds) => {
-                // a slave-only PTP port should never end up in the master state
-                debug_assert!(!default_ds.slave_only);
-
                 current_ds.steps_removed = 0;
 
                 parent_ds.parent_port_identity.clock_identity = defaultds.clock_identity;
@@ -339,18 +341,13 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, InBmca, 
                 if default_ds.slave_only {
                     match self.port_state {
                         PortState::Listening | PortState::Faulty => { /* do nothing */ }
-                        PortState::Slave(_) | PortState::Passive => {
+                        PortState::Slave(_) | PortState::Passive | PortState::Master => {
                             self.set_forced_port_state(PortState::Listening);
 
                             // consistent with Port<InBmca>::new()
                             let duration = self.config.announce_duration(&mut self.rng);
                             let reset_announce = PortAction::ResetAnnounceReceiptTimer { duration };
                             self.lifecycle.pending_action = actions![reset_announce];
-                        }
-                        PortState::Master => {
-                            let msg = "slave-only PTP port should not be in master state";
-                            debug_assert!(!default_ds.slave_only, "{msg}");
-                            log::error!("{msg}");
                         }
                     }
                 } else if self.multiport_disable.is_some() {
@@ -387,7 +384,8 @@ impl<A, C: Clock, F: Filter, R: Rng, S: PtpInstanceStateMutex> Port<'_, InBmca, 
 mod tests {
     use super::*;
     use crate::{
-        config::{ClockIdentity, InstanceConfig, SdoId},
+        bmc::bmca::Bmca,
+        config::{ClockIdentity, ClockQuality, InstanceConfig, SdoId},
         datastructures::{
             common::{PortIdentity, Tlv, TlvSetBuilder},
             messages::{AnnounceMessage, Header, Message, MessageBody, PtpVersion, MAX_DATA_LEN},
@@ -497,6 +495,7 @@ mod tests {
             sdo_id: SdoId::default(),
             slave_only: false,
             path_trace: false,
+            clock_quality: ClockQuality::default(),
         };
         let mut port = port.start_bmca();
         port.set_recommended_port_state(
@@ -516,6 +515,137 @@ mod tests {
             &InternalDefaultDS::new(instanceconfig),
         );
         assert!(matches!(port.port_state, PortState::Master));
+    }
+
+    #[test]
+    /// Tests that setting `slave_only` on a port currently in the master state will cause it
+    /// to be demoted to a listening state.
+    fn test_slave_only_demotes_master_on_bmca() {
+        let state = setup_test_state();
+        let mut port = setup_test_port(&state).start_bmca();
+
+        port.set_forced_port_state(PortState::Master);
+        state.borrow_mut().default_ds.slave_only = true;
+
+        let default_ds = state.borrow().default_ds;
+        port.set_recommended_port_state(&RecommendedState::M1(default_ds), &default_ds);
+
+        assert!(matches!(port.port_state, PortState::Listening));
+        let mut pending_action = port.lifecycle.pending_action;
+        assert!(matches!(
+            pending_action.next(),
+            Some(PortAction::ResetAnnounceReceiptTimer { .. })
+        ));
+        assert!(pending_action.next().is_none());
+    }
+
+    #[test]
+    /// Tests that a slave-only port recommended as master is put into the listening
+    /// state by `set_recommended_state`, and that the M1 dataset update still runs.
+    fn test_slave_only_recommended_master_via_set_recommended_state() {
+        let state = setup_test_state();
+        let mut port = setup_test_port(&state).start_bmca();
+
+        port.set_forced_port_state(PortState::Passive);
+        state.borrow_mut().default_ds.slave_only = true;
+
+        let default_ds = state.borrow().default_ds;
+        let mut path_trace_ds = PathTraceDS::new(false);
+        let mut time_properties_ds = Default::default();
+
+        // Seeded with values the M1 update has to overwrite, so that the dataset
+        // assertions below cannot pass vacuously.
+        let mut current_ds = InternalCurrentDS { steps_removed: 5 };
+        let mut parent_ds = InternalParentDS::new(default_ds);
+        parent_ds.grandmaster_identity = ClockIdentity([0xff; 8]);
+
+        port.set_recommended_state(
+            RecommendedState::M1(default_ds),
+            &mut path_trace_ds,
+            &mut time_properties_ds,
+            &mut current_ds,
+            &mut parent_ds,
+            &default_ds,
+        );
+
+        assert!(matches!(port.port_state, PortState::Listening));
+        let mut pending_action = port.lifecycle.pending_action;
+        assert!(matches!(
+            pending_action.next(),
+            Some(PortAction::ResetAnnounceReceiptTimer { .. })
+        ));
+        assert!(pending_action.next().is_none());
+
+        assert_eq!(current_ds.steps_removed, 0);
+        assert_eq!(parent_ds.grandmaster_identity, default_ds.clock_identity);
+    }
+
+    #[test]
+    /// Tests a port that would normally become a master is prevented from becoming one if
+    /// `slave_only` is set.
+    fn test_slave_only_cannot_become_master() {
+        let state = setup_test_state();
+        let mut port = setup_test_port(&state);
+
+        // Scoped to ensure the mutable state reference is dropped
+        {
+            let mut state_ref = state.borrow_mut();
+            // Local state is forced to slave only, but has high priority and clock class
+            state_ref.default_ds.slave_only = true;
+            state_ref.default_ds.priority_1 = 0;
+            state_ref.default_ds.clock_quality.clock_class = 1;
+        }
+
+        let mut foreign_message = default_announce_message();
+        foreign_message.grandmaster_priority_1 = 255;
+        foreign_message.grandmaster_identity = ClockIdentity([1; 8]);
+        foreign_message.header.source_port_identity = PortIdentity {
+            clock_identity: ClockIdentity([2; 8]),
+            port_number: 1,
+        };
+        let announce_message = Message {
+            header: foreign_message.header,
+            body: MessageBody::Announce(foreign_message),
+            suffix: Default::default(),
+        };
+        let mut packet = [0; MAX_DATA_LEN];
+        let packet_len = announce_message.serialize(&mut packet).unwrap();
+        let packet = &packet[..packet_len];
+
+        let mut actions = port.handle_general_receive(packet);
+        let Some(PortAction::ResetAnnounceReceiptTimer { .. }) = actions.next() else {
+            panic!("Unexpected action");
+        };
+        assert!(actions.next().is_none());
+        drop(actions);
+
+        let mut port = port.start_bmca();
+        port.calculate_best_local_announce_message();
+        // We expect the port to stay in passive mode even with a recommended state of M1
+        port.set_forced_port_state(PortState::Passive);
+
+        let default_ds = state.borrow().default_ds;
+        let recommended_state = Bmca::<()>::calculate_recommended_state(
+            &default_ds,
+            None,
+            port.best_local_announce_message_for_state(),
+            &PortState::Passive,
+        )
+        .unwrap();
+
+        assert!(matches!(recommended_state, RecommendedState::M1(_)));
+
+        // The recommended state should be "rejected" since slave_only is set to true,
+        // the port should not be promoted to master.
+        port.set_recommended_port_state(&recommended_state, &default_ds);
+
+        assert!(matches!(port.port_state, PortState::Listening));
+        let mut pending_action = port.lifecycle.pending_action;
+        assert!(matches!(
+            pending_action.next(),
+            Some(PortAction::ResetAnnounceReceiptTimer { .. })
+        ));
+        assert!(pending_action.next().is_none());
     }
 
     #[test]
@@ -670,5 +800,50 @@ mod tests {
             panic!("Unexpected action");
         };
         assert!(actions.next().is_none());
+    }
+
+    #[test]
+    fn path_trace_oversized_tlv_does_not_panic() {
+        let state = setup_test_state();
+
+        let mut state_ref = state.borrow_mut();
+        state_ref.parent_ds.parent_port_identity.clock_identity.0 = [1, 2, 3, 4, 5, 6, 7, 8];
+        state_ref.path_trace_ds = PathTraceDS::new(true);
+        drop(state_ref);
+
+        let mut port = setup_test_port(&state);
+        port.set_forced_port_state(PortState::Slave(SlaveState::new(Default::default())));
+
+        let mut announce = default_announce_message();
+        announce.header.source_port_identity.clock_identity.0 = [1, 2, 3, 4, 5, 6, 7, 8];
+
+        // 129 ClockIdentity entries (129 * 8 = 1032 bytes). None equals the
+        // local clock identity ([0; 8]) so loop-detection does not trigger.
+        // 129 > capacity 128 => ArrayVec collect panics.
+        let payload = [0xaau8; 129 * 8];
+
+        let mut suffix = [0u8; 2048];
+        let mut tlv_builder = TlvSetBuilder::new(&mut suffix);
+        tlv_builder
+            .add(Tlv {
+                tlv_type: TlvType::PathTrace,
+                value: payload.as_ref().into(),
+            })
+            .unwrap();
+
+        let announce_message = Message {
+            header: announce.header,
+            body: MessageBody::Announce(announce),
+            suffix: tlv_builder.build(),
+        };
+
+        // 34 (header) + 30 (announce body) + 4 + 1032 (TLV) = 1100 bytes,
+        // well within statime-linux's 2048-byte general receive buffer.
+        let mut packet = [0u8; 2048];
+        let packet_len = announce_message.serialize(&mut packet).unwrap();
+        let packet = &packet[..packet_len];
+
+        // This call panics (ArrayVec capacity overflow) => daemon crash / DoS.
+        let _ = port.handle_general_receive(packet);
     }
 }

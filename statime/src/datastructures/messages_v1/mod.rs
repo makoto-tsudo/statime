@@ -5,7 +5,7 @@ pub(crate) use follow_up::*;
 pub use header::*;
 use crate::{config::LeapIndicator, time::{Interval, Time}, PtpInstanceState};
 
-use super::{common::{variance_v2_to_v1, v1_uuid, GrandmasterPropertiesV1, PortIdentity, WireTimestampV1, V1_DEFAULT_CLOCK_IDENTIFIER, V1_DEFAULT_STRATUM}, datasets::{InternalDefaultDS, InternalParentDS}, messages::EnumConversionError, WireFormatError};
+use super::{common::{variance_v2_to_v1, v1_uuid, GrandmasterPropertiesV1, PortIdentity, WireTimestampV1, stratum_from_v2, V1_DEFAULT_CLOCK_IDENTIFIER}, datasets::{InternalDefaultDS, InternalParentDS}, messages::EnumConversionError, WireFormatError};
 /* use self::{
     management::ManagementMessage,
 }; */
@@ -261,7 +261,7 @@ impl Message {
                     default_ds.clock_quality.offset_scaled_log_variance,
                 ),
                 local_steps_removed: global.current_ds.steps_removed,
-                local_clock_stratum: V1_DEFAULT_STRATUM,
+                local_clock_stratum: stratum_from_v2(default_ds.clock_quality),
                 local_clock_identifier: V1_DEFAULT_CLOCK_IDENTIFIER,
                 parent_communication_technology: 1,
                 parent_uuid: v1_uuid(parent_port_identity.clock_identity),

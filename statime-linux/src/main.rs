@@ -5,7 +5,7 @@ use std::{
 use clap::Parser;
 use rand::{rngs::StdRng, SeedableRng};
 use statime::{
-    config::{ClockIdentity, InstanceConfig, SdoId, TimePropertiesDS, TimeSource},
+    config::{ClockIdentity, ClockQuality, InstanceConfig, SdoId, TimePropertiesDS, TimeSource},
     filters::{Filter, KalmanConfiguration, KalmanFilter},
     overlay_clock::{CallbackExporter, OverlayClock},
     port::{
@@ -347,7 +347,11 @@ async fn actual_main() {
             .expect("could not determine config file path"),
     );
 
-    let allowed_interfaces = config.ports.iter().map(|port|port.interface).collect::<Vec<_>>();
+    let allowed_interfaces = config
+        .ports
+        .iter()
+        .map(|port| port.interface)
+        .collect::<Vec<_>>();
     let clock_identity = config.identity.unwrap_or(ClockIdentity(
         get_clock_id(&allowed_interfaces).expect("could not get clock identity"),
     ));
@@ -362,6 +366,7 @@ async fn actual_main() {
         slave_only: config.slave_only,
         sdo_id: SdoId::try_from(config.sdo_id).expect("sdo-id should be between 0 and 4095"),
         path_trace: config.path_trace,
+        clock_quality: ClockQuality::default(),
     };
 
     let time_properties_ds =
@@ -1138,7 +1143,11 @@ fn get_clock_id(allowed_names: &[InterfaceName]) -> Option<[u8; 8]> {
         .unwrap()
         .into_iter()
         .filter_map(|(name, data)| {
-            if allowed_names.contains(&name) { data.mac() } else { None }
+            if allowed_names.contains(&name) {
+                data.mac()
+            } else {
+                None
+            }
         });
 
     for mac in candidates {

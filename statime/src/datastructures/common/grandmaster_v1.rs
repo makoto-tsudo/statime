@@ -6,15 +6,24 @@ pub(crate) const V2_COMPAT_PRIORITY1: u8 = 128;
 pub(crate) const V2_COMPAT_PRIORITY1_PREFERRED: u8 = 64;
 pub(crate) const V2_COMPAT_PRIORITY2: u8 = 128;
 
-/// Stratum announced for clocks that are not described by PTPv1 themselves
-/// (our own clock, or a grandmaster learned over PTPv2)
-pub(crate) const V1_DEFAULT_STRATUM: u8 = 4;
-/// Clock identifier announced together with [`V1_DEFAULT_STRATUM`]
+/// Stratum corresponding to the default PTPv2 clock class (248)
+const V1_DEFAULT_STRATUM: u8 = 4;
+/// Clock identifier announced for clocks that are not described by PTPv1
+/// themselves (our own clock, or a grandmaster learned over PTPv2)
 pub(crate) const V1_DEFAULT_CLOCK_IDENTIFIER: [u8; 4] = *b"DFLT";
 
 /// PTPv2 stores the variance with an offset of 0x8000, PTPv1 without it
 pub(crate) fn variance_v2_to_v1(variance: u16) -> i16 {
     (variance ^ 0x8000) as i16
+}
+
+/// Approximate inverse of [`GrandmasterPropertiesV1::v2_clock_quality`], used
+/// for clocks that are not described by PTPv1 themselves
+pub(crate) fn stratum_from_v2(clock_quality: ClockQuality) -> u8 {
+    match clock_quality.clock_class {
+        255 => 255,
+        class => class.saturating_sub(248 - V1_DEFAULT_STRATUM).max(1),
+    }
 }
 
 fn variance_v1_to_v2(variance: i16) -> u16 {
@@ -56,7 +65,7 @@ impl GrandmasterPropertiesV1 {
             clock_uuid: v1_uuid(identity),
             port_id: 1,
             sequence_id: 0,
-            clock_stratum: V1_DEFAULT_STRATUM,
+            clock_stratum: stratum_from_v2(clock_quality),
             clock_identifier: V1_DEFAULT_CLOCK_IDENTIFIER,
             clock_variance: variance_v2_to_v1(clock_quality.offset_scaled_log_variance),
             preferred: priority_1 < V2_COMPAT_PRIORITY1,
@@ -152,5 +161,16 @@ mod tests {
             .clock_class
         };
         assert!(class(3) < class(4) && class(4) < class(255));
+
+        let stratum = |clock_class| {
+            stratum_from_v2(ClockQuality {
+                clock_class,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            [6, 247, 248, 255].map(stratum),
+            [1, 3, V1_DEFAULT_STRATUM, 255]
+        );
     }
 }
